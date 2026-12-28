@@ -156,6 +156,14 @@ public final class SoundProcessingProfiles {
     private static boolean desiredSurroundOn = true;
     private static int desiredSurroundLevel = 0;
     private static int desiredThreeD = 0;
+
+    /* Temporary speaker diagnostic test tone state (non-persistent; resets on exit/disconnect). */
+    public static final int[] SPEAKER_TEST_FREQS = new int[]{
+        70, 250, 500, 1000, 2000, 3500, 5000, 8000
+    };
+    private static boolean speakerTestEnabled;
+    private static int speakerTestChannel;
+    private static int speakerTestFreqIdx = 3; /* default 1000 Hz */
     /* In-flight commands sent to MOST (separate from MOST-confirmed amp* telemetry). */
     private static boolean sentSurroundOn = true;
     private static long surroundOnCmdSentAtMs;
@@ -215,6 +223,9 @@ public final class SoundProcessingProfiles {
             desiredSurroundOn = true;
             desiredSurroundLevel = 0;
             desiredThreeD = 0;
+            speakerTestEnabled = false;
+            speakerTestChannel = 0;
+            speakerTestFreqIdx = 3;
             sentSurroundOn = true;
             surroundOnCmdSentAtMs = 0L;
             pendingSurroundTarget = UNSET;
@@ -755,6 +766,111 @@ public final class SoundProcessingProfiles {
         notifyUi();
     }
 
+    /** Detect active logical speaker/channel count for the speaker diagnostic menu (2, 6, or 8). */
+    public static int getDetectedSpeakerChannelCount() {
+        if (isAmp512()) return 8;
+        if (SoundControlUi.surroundSupported() || CarPlaySettingsUi.available()) return 6;
+        return 2;
+    }
+
+    public static boolean isSpeakerTestEnabled() {
+        synchronized (LOCK) { return speakerTestEnabled; }
+    }
+
+    public static int getSpeakerTestChannel() {
+        int maxCh = getDetectedSpeakerChannelCount();
+        synchronized (LOCK) {
+            return clamp(speakerTestChannel, 0, maxCh - 1);
+        }
+    }
+
+    public static int getSpeakerTestFreqIndex() {
+        synchronized (LOCK) {
+            return clamp(speakerTestFreqIdx, 0, SPEAKER_TEST_FREQS.length - 1);
+        }
+    }
+
+    public static int getSpeakerTestFreqHz() {
+        return SPEAKER_TEST_FREQS[getSpeakerTestFreqIndex()];
+    }
+
+    public static void setSpeakerTestEnabled(boolean enabled) {
+        boolean changed;
+        synchronized (LOCK) {
+            changed = (speakerTestEnabled != enabled);
+            speakerTestEnabled = enabled;
+        }
+        sendSpeakerTestToHook();
+        if (changed) {
+            applyActiveProfile(false);
+            notifyUi();
+        }
+    }
+
+    public static void setSpeakerTestChannel(int channel) {
+        int maxCh = getDetectedSpeakerChannelCount();
+        int clamped = clamp(channel, 0, maxCh - 1);
+        boolean active;
+        synchronized (LOCK) {
+            speakerTestChannel = clamped;
+            active = speakerTestEnabled;
+        }
+        if (active) {
+            sendSpeakerTestToHook();
+        }
+        notifyUi();
+    }
+
+    public static void setSpeakerTestFreqIndex(int idx) {
+        int clamped = clamp(idx, 0, SPEAKER_TEST_FREQS.length - 1);
+        boolean active;
+        synchronized (LOCK) {
+            speakerTestFreqIdx = clamped;
+            active = speakerTestEnabled;
+        }
+        if (active) {
+            sendSpeakerTestToHook();
+        }
+        notifyUi();
+    }
+
+    public static void stopSpeakerTest() {
+        boolean wasEnabled;
+        synchronized (LOCK) {
+            wasEnabled = speakerTestEnabled;
+            speakerTestEnabled = false;
+        }
+        if (wasEnabled) {
+            sendSpeakerTestToHook();
+            applyActiveProfile(false);
+            notifyUi();
+        }
+    }
+
+    public static void sendSpeakerTestToHook() {
+        boolean on;
+        int ch;
+        int freq;
+        int maxCh = getDetectedSpeakerChannelCount();
+        synchronized (LOCK) {
+            on = speakerTestEnabled;
+            ch = clamp(speakerTestChannel, 0, maxCh - 1);
+            freq = SPEAKER_TEST_FREQS[clamp(speakerTestFreqIdx, 0, SPEAKER_TEST_FREQS.length - 1)];
+        }
+        try {
+            CarplayBus.getInstance().sendBinary(
+                CarplayBus.CMD_SPEAKER_TEST,
+                new byte[]{
+                    (byte) (on ? 1 : 0),
+                    (byte) ch,
+                    (byte) (freq & 0xFF),
+                    (byte) ((freq >> 8) & 0xFF)
+                });
+        } catch (Throwable t) {
+            Log.w(TAG, "CMD_SPEAKER_TEST send failed: " + t);
+        }
+    }
+
     /** Push sticky 11-byte CMD_AUDIO_CFG [h20, h51, hbm512, c20, r20, c51, r51, c512, r512, cm51, cm512] to libcarplay_hook.so. */
     public static void sendAudioHeightCfgToHook() {
         boolean amp512 = isAmp512();
@@ -801,9 +917,13 @@ public final class SoundProcessingProfiles {
                 }
                 activeHookFormat = FMT_NONE;
                 lastCarPlayFormat = FMT_2_0;
+                speakerTestEnabled = false;
             }
         }
         if (changed) {
+            if (!connected) {
+                sendSpeakerTestToHook();
+            }
             Log.i(TAG, "CarPlay connected=" + connected);
             applyActiveProfile(!connected);
             notifyUi();
@@ -1090,6 +1210,13 @@ public final class SoundProcessingProfiles {
                 wantSurround = surroundMin;
                 wantThreeD = HEIGHT_LOW;
                 wantOn = true;
+            }
+
+            if (speakerTestEnabled) {
+                /* Keep amp DSP linear and height unmuted (0 dB on 5.1.2) during channel test. */
+                wantOn = true;
+                wantSurround = surroundMin;
+                wantThreeD = amp512 ? HEIGHT_LOW : HEIGHT_OFF;
             }
 
             haveDesired = true;

@@ -76,6 +76,103 @@ volatile int spa_trim_r_51 = 0;
 volatile int spa_trim_c_512 = 0;
 volatile int spa_trim_r_512 = 0;
 
+/* Diagnostic speaker test tone (CMD_SPEAKER_TEST):
+ * bit 31 = enable, bits 24..26 = target channel (0..7), bits 0..15 = freqHz. */
+static volatile uint32_t spa_speaker_test_cfg = 0u;
+static double spa_speaker_test_phase = 0.0;
+static double spa_speaker_test_env = 0.0;
+static uint32_t spa_speaker_test_last_cfg = 0u;
+
+void spa_audio_set_speaker_test(int enable, unsigned channel, unsigned freqHz)
+{
+    uint32_t packed = 0u;
+    if (enable) {
+        if (channel >= 8u) channel = 0u;
+        if (freqHz < 20u) freqHz = 20u;
+        if (freqHz > 16000u) freqHz = 16000u;
+        packed = 0x80000000u | ((channel & 0x7u) << 24) | (freqHz & 0xFFFFu);
+    }
+    __atomic_store_n(&spa_speaker_test_cfg, packed, __ATOMIC_RELEASE);
+}
+
+static int spa_speaker_test_override_s32(int32_t *buf, size_t frames, unsigned channels)
+{
+    uint32_t cfg = __atomic_load_n(&spa_speaker_test_cfg, __ATOMIC_ACQUIRE);
+    unsigned targetCh, freqHz;
+    size_t f;
+    double step;
+    const double kTwoPi = 6.28318530717958647692;
+    const double kGain = 0.25; /* -12 dBFS safe diagnostic level */
+
+    if (!(cfg & 0x80000000u) || !buf || !frames || !channels) {
+        spa_speaker_test_env = 0.0;
+        spa_speaker_test_phase = 0.0;
+        spa_speaker_test_last_cfg = 0u;
+        return 0;
+    }
+    targetCh = (cfg >> 24) & 0x7u;
+    if (targetCh >= channels) targetCh = 0u;
+    freqHz = cfg & 0xFFFFu;
+    if (freqHz < 20u) freqHz = 1000u;
+    if ((cfg >> 24) != (spa_speaker_test_last_cfg >> 24)) {
+        spa_speaker_test_env = 0.0;
+    }
+    spa_speaker_test_last_cfg = cfg;
+    memset(buf, 0, frames * channels * sizeof(int32_t));
+    step = kTwoPi * (double)freqHz / 48000.0;
+    for (f = 0; f < frames; f++) {
+        double v;
+        if (spa_speaker_test_env < 1.0) {
+            spa_speaker_test_env += (1.0 / 480.0); /* 10 ms fade-in */
+            if (spa_speaker_test_env > 1.0) spa_speaker_test_env = 1.0;
+        }
+        v = sin(spa_speaker_test_phase) * spa_speaker_test_env * kGain;
+        spa_speaker_test_phase += step;
+        if (spa_speaker_test_phase >= kTwoPi) spa_speaker_test_phase -= kTwoPi;
+        buf[f * channels + targetCh] = (int32_t)(v * 2147483647.0);
+    }
+    return 1;
+}
+
+static int spa_speaker_test_override_s16(int16_t *buf, size_t frames, unsigned channels)
+{
+    uint32_t cfg = __atomic_load_n(&spa_speaker_test_cfg, __ATOMIC_ACQUIRE);
+    unsigned targetCh, freqHz;
+    size_t f;
+    double step;
+    const double kTwoPi = 6.28318530717958647692;
+    const double kGain = 0.25;
+
+    if (!(cfg & 0x80000000u) || !buf || !frames || !channels) {
+        spa_speaker_test_env = 0.0;
+        spa_speaker_test_phase = 0.0;
+        spa_speaker_test_last_cfg = 0u;
+        return 0;
+    }
+    targetCh = (cfg >> 24) & 0x7u;
+    if (targetCh >= channels) targetCh = 0u;
+    freqHz = cfg & 0xFFFFu;
+    if (freqHz < 20u) freqHz = 1000u;
+    if ((cfg >> 24) != (spa_speaker_test_last_cfg >> 24)) {
+        spa_speaker_test_env = 0.0;
+    }
+    spa_speaker_test_last_cfg = cfg;
+    memset(buf, 0, frames * channels * sizeof(int16_t));
+    step = kTwoPi * (double)freqHz / 48000.0;
+    for (f = 0; f < frames; f++) {
+        double v;
+        if (spa_speaker_test_env < 1.0) {
+            spa_speaker_test_env += (1.0 / 480.0);
+            if (spa_speaker_test_env > 1.0) spa_speaker_test_env = 1.0;
+        }
+        v = sin(spa_speaker_test_phase) * spa_speaker_test_env * kGain;
+        spa_speaker_test_phase += step;
+        if (spa_speaker_test_phase >= kTwoPi) spa_speaker_test_phase -= kTwoPi;
+        buf[f * channels + targetCh] = (int16_t)(v * 32767.0);
+    }
+    return 1;
+}
+
 /* 20 ms linear slew at 48 kHz for click-free live trim and HBM toggles. */
 #define SPA_TRIM_RAMP_FRAMES    960.0f
 #define SPA_TRIM_STEP_PER_FRAME (1.0f / SPA_TRIM_RAMP_FRAMES)
@@ -7628,6 +7725,8 @@ static int spa_pcm_sink_write_one_detached_period(void)
         }
         if (!realWrite)
             realWrite = (spa_snd_write_t)dlsym(RTLD_NEXT, "snd_pcm_plugin_write");
+        (void)spa_speaker_test_override_s32(spa_pcm_sink.scratch,
+                                            SPA_PCM_SINK_PERIOD_FRAMES, channels);
         written = spa_pcm_write_bounded(realWrite, handle, spa_pcm_sink.scratch,
                                          bytes, channels, 1, 1);
         if ((written == -EIO || written == -ETIMEDOUT) &&
@@ -9186,8 +9285,17 @@ HOOK_EXPORT ssize_t snd_pcm_plugin_write(snd_pcm_t *handle, const void *buffer, 
     sourceChannels = spa_pcm_sink.sourceChannels;
     outputChannels = spa_pcm_sink.outputChannels;
     if (!useBridge) {
+        static int16_t diagS16[SPA_PCM_SINK_PERIOD_FRAMES * 2u];
+        const void *writeBuf = buffer;
         pthread_mutex_unlock(&spa_pcm_sink.lock);
-        written = real(handle, buffer, size);
+        if (sourceChannels >= 1u && sourceChannels <= 2u &&
+            size > 0u && size <= sizeof(diagS16) &&
+            (size % (sourceChannels * sizeof(int16_t))) == 0u &&
+            spa_speaker_test_override_s16(diagS16, size / (sourceChannels * sizeof(int16_t)),
+                                          sourceChannels)) {
+            writeBuf = diagS16;
+        }
+        written = real(handle, writeBuf, size);
         writeError = errno;
         spa_pcm_io_unlock();
         errno = writeError;
@@ -9354,6 +9462,7 @@ HOOK_EXPORT ssize_t snd_pcm_plugin_write(snd_pcm_t *handle, const void *buffer, 
      * the state lock into the real plugin write.  ioLock keeps scratch and the
      * handle stable until the call returns. */
     pthread_mutex_unlock(&spa_pcm_sink.lock);
+    (void)spa_speaker_test_override_s32(spa_pcm_sink.scratch, frames, outputChannels);
     /* Physical QSA is configured natively for S32_LE (Q1.31 / 24-in-32), so
      * libasound passes these samples straight through to deva-ctrl-qc without
      * running a software S16->S32 conversion loop. */

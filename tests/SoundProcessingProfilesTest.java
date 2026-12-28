@@ -479,7 +479,7 @@ public final class SoundProcessingProfilesTest {
 
         /* Open PAGE_ROOT */
         call(nav, "openRootPage", new Class[]{ int.class }, Integer.valueOf(-1));
-        check(menu.getChildrenSize() == 4, "external_512 root page must have 4 sections, got " + menu.getChildrenSize());
+        check(menu.getChildrenSize() == 5, "external_512 root page must have 5 sections (+Speaker diagnostics), got " + menu.getChildrenSize());
         check(titleLbl.getTextIds()[0] == SoundControlUi.TEXT_SURROUND_LABEL, "root title = Sound processing");
         check(crumbLbl.getTextIds()[0] == 1000502, "root breadcrumb preserves stock localized Sound effects title");
 
@@ -558,16 +558,29 @@ public final class SoundProcessingProfilesTest {
 
         /* BACK -> PAGE_ROOT -> BACK -> PAGE_EFFECTS restores original localized title & breadcrumb. */
         check(Boolean.TRUE.equals(call(nav, "handleBack", new Class[0])), "BACK to PAGE_ROOT");
-        check(menu.getChildrenSize() == 4, "back at PAGE_ROOT (4 sections)");
+        check(menu.getChildrenSize() == 5, "back at PAGE_ROOT (5 sections)");
+        /* Open Speaker diagnostics on 5.1.2 -> 8 speaker choices, auto-stops on Back. */
+        call(nav, "openProfilePage", new Class[]{ int.class, int.class }, Integer.valueOf(7), Integer.valueOf(1009924));
+        check(menu.getChildrenSize() == 3, "Speaker diagnostics has 3 rows (Test tone, Speaker, Frequency), got " + menu.getChildrenSize());
+        MenuItemController diagCh8 = (MenuItemController) menu.getChild(1);
+        check(diagCh8.getTextIds().length == 8, "external_512 speaker diagnostics must list 8 channels, got " + diagCh8.getTextIds().length);
+        SoundProcessingProfiles.setSpeakerTestEnabled(true);
+        check(SoundProcessingProfiles.isSpeakerTestEnabled(), "speaker test tone enabled");
+        check(Boolean.TRUE.equals(call(nav, "handleBack", new Class[0])), "BACK from PAGE_DIAG to PAGE_ROOT");
+        check(!SoundProcessingProfiles.isSpeakerTestEnabled(), "leaving PAGE_DIAG must stop speaker test tone");
         check(Boolean.TRUE.equals(call(nav, "handleBack", new Class[0])), "BACK to PAGE_EFFECTS");
         check(menu.getChildrenSize() == 4 && menu.getChild(1) == entry, "original Sound effects items restored");
         check(titleLbl.getTextIds()[0] == 1000502 && crumbLbl.getTextIds()[0] == 1000501,
             "original Sound effects title & breadcrumb restored");
 
-        /* Switch to stock external (5.1): PAGE_ROOT has 3 sections (no 5.1.2), 2.0 uses "3D effect" always enabled. */
+        /* Switch to stock external (5.1): PAGE_ROOT has 4 sections (no 5.1.2, +Speaker diagnostics), 2.0 uses "3D effect" always enabled. */
         CarPlaySettingsUi.setAmp512ForTest(false);
         call(nav, "openRootPage", new Class[]{ int.class }, Integer.valueOf(-1));
-        check(menu.getChildrenSize() == 3, "external 5.1 root page must have 3 sections (no 5.1.2), got " + menu.getChildrenSize());
+        check(menu.getChildrenSize() == 4, "external 5.1 root page must have 4 sections (no 5.1.2, +Speaker diagnostics), got " + menu.getChildrenSize());
+        call(nav, "openProfilePage", new Class[]{ int.class, int.class }, Integer.valueOf(7), Integer.valueOf(1009924));
+        MenuItemController diagCh6 = (MenuItemController) menu.getChild(1);
+        check(diagCh6.getTextIds().length == 6, "external 5.1 speaker diagnostics must list 6 channels, got " + diagCh6.getTextIds().length);
+        call(nav, "handleBack", new Class[0]);
         call(nav, "openProfilePage", new Class[]{ int.class, int.class }, Integer.valueOf(3), Integer.valueOf(1009921));
         MenuItemController cp20ThreeD = (MenuItemController) menu.getChild(2);
         check("3D effect".equals(call(toneFactory, "getText", new Class[]{ int.class }, Integer.valueOf(cp20ThreeD.getLabelId()))),

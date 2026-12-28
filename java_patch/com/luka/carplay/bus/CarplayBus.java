@@ -75,6 +75,7 @@ public final class CarplayBus {
     public static final int CMD_AUDIO_CFG      = 0x011E;   /* binary: [u8 h20 0/1][u8 h51 0/1][u8 hbm512 0/1][s8 c20 r20 c51 r51 c512 r512 dB][u8 cm51][u8 cm512] */
     public static final int CMD_APPLINKS_REFRESH = 0x011F; /* [u8 1] or ASCII bundleID */
     public static final int CMD_AUDIO_TYPE_ACK   = 0x0120; /* [u8 audioType] responseUpdateMainAudioType ACK */
+    public static final int CMD_SPEAKER_TEST     = 0x0121; /* [u8 enable 0/1][u8 ch 0..7][u16 LE freqHz] */
 
     public interface Listener {
         void onFrame(int type, int flags, byte[] payload, int len);

@@ -89,6 +89,9 @@ public final class SoundControlUi {
     public static final int MODEL_CP512_REAR     = 1000914;
     public static final int MODEL_CP51_CM        = 1000915;
     public static final int MODEL_CP512_CM       = 1000916;
+    public static final int MODEL_DIAG_TEST_ON   = 1000917;
+    public static final int MODEL_DIAG_CHANNEL   = 1000918;
+    public static final int MODEL_DIAG_FREQUENCY = 1000919;
     private static final int INDEX_GEN_SOUND_PROC = MODEL_GEN_SOUND_PROC % 100000;
     private static final int INDEX_GEN_SURROUND   = MODEL_GEN_SURROUND % 100000;
     private static final int INDEX_GEN_THREE_D    = MODEL_GEN_THREE_D % 100000;
@@ -106,6 +109,9 @@ public final class SoundControlUi {
     private static final int INDEX_CP512_REAR     = MODEL_CP512_REAR % 100000;
     private static final int INDEX_CP51_CM        = MODEL_CP51_CM % 100000;
     private static final int INDEX_CP512_CM       = MODEL_CP512_CM % 100000;
+    private static final int INDEX_DIAG_TEST_ON   = MODEL_DIAG_TEST_ON % 100000;
+    private static final int INDEX_DIAG_CHANNEL   = MODEL_DIAG_CHANNEL % 100000;
+    private static final int INDEX_DIAG_FREQUENCY = MODEL_DIAG_FREQUENCY % 100000;
 
     private static final int SCREEN_SOUND_MAIN = 1000005;
     private static final int SCREEN_SOUND_EFFECTS = 1000006;
@@ -139,6 +145,9 @@ public final class SoundControlUi {
     private static volatile ChoiceModel cp51RearModel;
     private static volatile ChoiceModel cp512CentreModel;
     private static volatile ChoiceModel cp512RearModel;
+    private static volatile ChoiceModel diagTestOnModel;
+    private static volatile ChoiceModel diagChannelModel;
+    private static volatile ChoiceModel diagFrequencyModel;
     private static volatile int savedThreeDMode = -1;
     private static volatile ChoiceModel amplifierVariantModel;
     private static volatile ChoiceModel audioPilotModel;
@@ -483,6 +492,9 @@ public final class SoundControlUi {
             if ((m = cp51RearModel) != null) m.setValue(SoundProcessingProfiles.getCp51Rear());
             if ((m = cp512CentreModel) != null) m.setValue(SoundProcessingProfiles.getCp512Centre());
             if ((m = cp512RearModel) != null) m.setValue(SoundProcessingProfiles.getCp512Rear());
+            if ((m = diagTestOnModel) != null) m.setValue(SoundProcessingProfiles.isSpeakerTestEnabled() ? 1 : 0);
+            if ((m = diagChannelModel) != null) m.setValue(SoundProcessingProfiles.getSpeakerTestChannel());
+            if ((m = diagFrequencyModel) != null) m.setValue(SoundProcessingProfiles.getSpeakerTestFreqIndex());
         } catch (Throwable ignored) {}
     }
 
@@ -981,6 +993,55 @@ public final class SoundControlUi {
                 m.setValue(SoundProcessingProfiles.getCp512Rear());
                 this.models[i] = m;
                 cp512RearModel = m;
+                return;
+            }
+            if (i == INDEX_DIAG_TEST_ON) {
+                if (this.models[i] != null) return;
+                final ChoiceModel m = new ChoiceModel(MODEL_DIAG_TEST_ON);
+                m.setChoiceListener(new DefaultChoiceListener() {
+                    public void itemSelected(int id, int value, int unused, int terminal) {
+                        try {
+                            int v = value != 0 ? 1 : 0;
+                            m.setValue(v);
+                            SoundProcessingProfiles.setSpeakerTestEnabled(v != 0);
+                        } catch (Throwable ignored) {}
+                    }
+                });
+                m.setValue(SoundProcessingProfiles.isSpeakerTestEnabled() ? 1 : 0);
+                this.models[i] = m;
+                diagTestOnModel = m;
+                return;
+            }
+            if (i == INDEX_DIAG_CHANNEL) {
+                if (this.models[i] != null) return;
+                final ChoiceModel m = new ChoiceModel(MODEL_DIAG_CHANNEL);
+                m.setChoiceListener(new DefaultChoiceListener() {
+                    public void itemSelected(int id, int value, int unused, int terminal) {
+                        try {
+                            m.setValue(value);
+                            SoundProcessingProfiles.setSpeakerTestChannel(value);
+                        } catch (Throwable ignored) {}
+                    }
+                });
+                m.setValue(SoundProcessingProfiles.getSpeakerTestChannel());
+                this.models[i] = m;
+                diagChannelModel = m;
+                return;
+            }
+            if (i == INDEX_DIAG_FREQUENCY) {
+                if (this.models[i] != null) return;
+                final ChoiceModel m = new ChoiceModel(MODEL_DIAG_FREQUENCY);
+                m.setChoiceListener(new DefaultChoiceListener() {
+                    public void itemSelected(int id, int value, int unused, int terminal) {
+                        try {
+                            m.setValue(value);
+                            SoundProcessingProfiles.setSpeakerTestFreqIndex(value);
+                        } catch (Throwable ignored) {}
+                    }
+                });
+                m.setValue(SoundProcessingProfiles.getSpeakerTestFreqIndex());
+                this.models[i] = m;
+                diagFrequencyModel = m;
                 return;
             }
             if (i == INDEX_SUBWOOFER) {

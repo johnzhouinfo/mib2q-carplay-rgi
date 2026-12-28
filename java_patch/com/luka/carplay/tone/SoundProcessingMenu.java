@@ -61,6 +61,7 @@ final class SoundProcessingMenu implements SoundProcessingProfiles.UiListener {
     static final int PAGE_CP_5_1         = 4;
     static final int PAGE_CP_5_1_2       = 5;
     static final int PAGE_SURROUND_ROTARY = 6;
+    static final int PAGE_DIAG           = 7;
 
     /* Stock Audi HMIToneEvoHigh rotary end-label text IDs (verified in ToneScreenBag1.tONESOUNDEFFECTLEVEL). */
     private static final int TEXT_STOCK_MINUS = 1000478;
@@ -115,6 +116,37 @@ final class SoundProcessingMenu implements SoundProcessingProfiles.UiListener {
     static final int TEXT_CENTRE_MGMT_HINT           = 1001054;
     static final int TEXT_LAST                       = 1001054;
 
+    /* Separate text ID block for the temporary speaker diagnostic submenu so
+     * FALLBACK_TEXTS stays 1:1 with deploy/lang/upmix_lang.py SOUND_PROC_TEXTS. */
+    static final int DIAG_TEXT_BASE                  = 1001900;
+    static final int TEXT_SEC_DIAG                   = 1001900;
+    static final int TEXT_SEC_DIAG_HINT_2CH          = 1001901;
+    static final int TEXT_SEC_DIAG_HINT_6CH          = 1001902;
+    static final int TEXT_SEC_DIAG_HINT_8CH          = 1001903;
+    static final int TEXT_DIAG_TEST_ON               = 1001904;
+    static final int TEXT_DIAG_TEST_ON_HINT          = 1001905;
+    static final int TEXT_DIAG_SPEAKER               = 1001906;
+    static final int TEXT_DIAG_SPEAKER_HINT          = 1001907;
+    static final int TEXT_DIAG_FREQ                  = 1001908;
+    static final int TEXT_DIAG_FREQ_HINT             = 1001909;
+    static final int TEXT_DIAG_CH_FL                 = 1001910;
+    static final int TEXT_DIAG_CH_FR                 = 1001911;
+    static final int TEXT_DIAG_CH_C                  = 1001912;
+    static final int TEXT_DIAG_CH_LFE                = 1001913;
+    static final int TEXT_DIAG_CH_LS                 = 1001914;
+    static final int TEXT_DIAG_CH_RS                 = 1001915;
+    static final int TEXT_DIAG_CH_TFL                = 1001916;
+    static final int TEXT_DIAG_CH_TFR                = 1001917;
+    static final int TEXT_DIAG_F_70                  = 1001918;
+    static final int TEXT_DIAG_F_250                 = 1001919;
+    static final int TEXT_DIAG_F_500                 = 1001920;
+    static final int TEXT_DIAG_F_1000                = 1001921;
+    static final int TEXT_DIAG_F_2000                = 1001922;
+    static final int TEXT_DIAG_F_3500                = 1001923;
+    static final int TEXT_DIAG_F_5000                = 1001924;
+    static final int TEXT_DIAG_F_8000                = 1001925;
+    static final int DIAG_TEXT_LAST                  = 1001925;
+
     private static final String[] FALLBACK_TEXTS = new String[]{
         "General",
         "Non-CarPlay audio (Radio, Media, Bluetooth)",
@@ -163,12 +195,42 @@ final class SoundProcessingMenu implements SoundProcessingProfiles.UiListener {
         "Mix front left and right into the centre"
     };
 
+    private static final String[] DIAG_FALLBACK_TEXTS = new String[]{
+        "Speaker diagnostics",
+        "Detected: 2ch (2.0) - play CarPlay audio to test",
+        "Detected: 6ch (5.1) - play CarPlay audio to test",
+        "Detected: 8ch (5.1.2) - play CarPlay audio to test",
+        "Test tone",
+        "Replace CarPlay audio with single-speaker tone",
+        "Speaker",
+        "Select speaker channel to test",
+        "Frequency",
+        "70 Hz sub, 500-1k mid, 3.5k-5k A-pillar tweeter",
+        "1: FL (Front Left)",
+        "2: FR (Front Right)",
+        "3: C (Centre)",
+        "4: LFE (Subwoofer)",
+        "5: Ls (Rear Left)",
+        "6: Rs (Rear Right)",
+        "7: TFL (Height Left / A-pillar)",
+        "8: TFR (Height Right / A-pillar)",
+        "70 Hz",
+        "250 Hz",
+        "500 Hz",
+        "1000 Hz",
+        "2000 Hz",
+        "3500 Hz",
+        "5000 Hz",
+        "8000 Hz"
+    };
+
     /* Deterministic internal IDs for focus restoration across Back and refreshes. */
     private static final int INTERNAL_ID_ENTRY         = 1009910;
     private static final int INTERNAL_ID_ROW_GENERAL   = 1009920;
     private static final int INTERNAL_ID_ROW_CP20      = 1009921;
     private static final int INTERNAL_ID_ROW_CP51      = 1009922;
     private static final int INTERNAL_ID_ROW_CP512     = 1009923;
+    private static final int INTERNAL_ID_ROW_DIAG      = 1009924;
     private static final int INTERNAL_ID_GEN_DSP       = 1009930;
     private static final int INTERNAL_ID_GEN_SURR      = 1009931;
     private static final int INTERNAL_ID_GEN_3D        = 1009932;
@@ -186,6 +248,9 @@ final class SoundProcessingMenu implements SoundProcessingProfiles.UiListener {
     private static final int INTERNAL_ID_CP512_REAR    = 1009944;
     private static final int INTERNAL_ID_CP51_CM       = 1009945;
     private static final int INTERNAL_ID_CP512_CM      = 1009946;
+    private static final int INTERNAL_ID_DIAG_ON       = 1009947;
+    private static final int INTERNAL_ID_DIAG_CH       = 1009948;
+    private static final int INTERNAL_ID_DIAG_FREQ     = 1009949;
 
     private static final int[] SUBMENU_BITMAPS = new int[]{ 39, 39, 39, 39 };
     private static final int[] COMBO_BITMAPS = createComboBitmaps();
@@ -217,11 +282,13 @@ final class SoundProcessingMenu implements SoundProcessingProfiles.UiListener {
     /* Cached subpage item arrays so revisiting subpages reuses the exact same widgets
      * and never leaks HMIModel.references or detached views in screen.views. */
     private boolean cachedPagesAmp512;
+    private int cachedDiagChannels;
     private MenuItemController[] cachedRootItems;
     private MenuItemController[] cachedGeneralItems;
     private MenuItemController[] cachedCp20Items;
     private MenuItemController[] cachedCp51Items;
     private MenuItemController[] cachedCp512Items;
+    private MenuItemController[] cachedDiagItems;
 
     private int page = PAGE_EFFECTS;
     private int lastRootFocusId = INTERNAL_ID_ROW_GENERAL;
@@ -350,11 +417,15 @@ final class SoundProcessingMenu implements SoundProcessingProfiles.UiListener {
         if (id >= TEXT_BASE && id <= TEXT_LAST) {
             return FALLBACK_TEXTS[id - TEXT_BASE];
         }
+        if (id >= DIAG_TEXT_BASE && id <= DIAG_TEXT_LAST) {
+            return DIAG_FALLBACK_TEXTS[id - DIAG_TEXT_BASE];
+        }
         return null;
     }
 
     static boolean handlesText(int id) {
-        return id >= TEXT_BASE && id <= TEXT_LAST;
+        return (id >= TEXT_BASE && id <= TEXT_LAST)
+            || (id >= DIAG_TEXT_BASE && id <= DIAG_TEXT_LAST);
     }
 
     int getPage() {
@@ -475,9 +546,13 @@ final class SoundProcessingMenu implements SoundProcessingProfiles.UiListener {
             return true;
         }
         if (page == PAGE_ROOT) {
+            SoundProcessingProfiles.stopSpeakerTest();
             page = PAGE_EFFECTS;
             renderCurrentPage(INTERNAL_ID_ENTRY);
             return true;
+        }
+        if (page == PAGE_DIAG) {
+            SoundProcessingProfiles.stopSpeakerTest();
         }
         page = PAGE_ROOT;
         renderCurrentPage(lastRootFocusId);
@@ -522,13 +597,15 @@ final class SoundProcessingMenu implements SoundProcessingProfiles.UiListener {
 
     private void invalidateAmpDependentCachesIfNeeded() {
         boolean amp512 = SoundProcessingProfiles.isAmp512();
+        int detectedCh = SoundProcessingProfiles.getDetectedSpeakerChannelCount();
         if (cachedRootItems != null || cachedCp20Items != null
-                || cachedCp51Items != null || cachedCp512Items != null) {
-            if (cachedPagesAmp512 != amp512) {
+                || cachedCp51Items != null || cachedCp512Items != null || cachedDiagItems != null) {
+            if (cachedPagesAmp512 != amp512 || cachedDiagChannels != detectedCh) {
                 cachedRootItems = null;
                 cachedCp20Items = null;
                 cachedCp51Items = null;
                 cachedCp512Items = null;
+                cachedDiagItems = null;
                 rootCp20Item = null;
                 rootCp51Item = null;
                 rootCp512Item = null;
@@ -540,6 +617,7 @@ final class SoundProcessingMenu implements SoundProcessingProfiles.UiListener {
             }
         }
         cachedPagesAmp512 = amp512;
+        cachedDiagChannels = detectedCh;
     }
 
     private void addCachedItems(MenuItemController[] items) {
@@ -611,6 +689,10 @@ final class SoundProcessingMenu implements SoundProcessingProfiles.UiListener {
                 buildCp512Page();
                 CarPlaySettingsUi.updateScreenTitleAndBreadcrumb(
                     screen, TEXT_SEC_CP512, SoundControlUi.TEXT_SURROUND_LABEL);
+            } else if (page == PAGE_DIAG) {
+                buildDiagPage();
+                CarPlaySettingsUi.updateScreenTitleAndBreadcrumb(
+                    screen, TEXT_SEC_DIAG, SoundControlUi.TEXT_SURROUND_LABEL);
             }
             syncCurrentPageEnabledStates();
             finalizeMenuRebuild(restoreFocusId, null);
@@ -639,6 +721,14 @@ final class SoundProcessingMenu implements SoundProcessingProfiles.UiListener {
             cp51.setInfolineTextIdsDisabled(new int[]{ TEXT_SPATIAL_REQUIRED_HINT });
             rootCp51Item = cp51;
 
+            int detectedCh = SoundProcessingProfiles.getDetectedSpeakerChannelCount();
+            int diagHint = (detectedCh >= 8) ? TEXT_SEC_DIAG_HINT_8CH
+                : (detectedCh >= 6 ? TEXT_SEC_DIAG_HINT_6CH : TEXT_SEC_DIAG_HINT_2CH);
+            MenuItemController diag = createSubmenuRow(TEXT_SEC_DIAG, diagHint,
+                INTERNAL_ID_ROW_DIAG, SoundProcessingProfiles.FMT_NONE, new Runnable() {
+                    public void run() { openProfilePage(PAGE_DIAG, INTERNAL_ID_ROW_DIAG); }
+                });
+
             if (SoundProcessingProfiles.isAmp512()) {
                 MenuItemController cp512 = createSubmenuRow(TEXT_SEC_CP512, TEXT_SEC_CP512_HINT_V2,
                     INTERNAL_ID_ROW_CP512, SoundProcessingProfiles.FMT_5_1_2, new Runnable() {
@@ -646,10 +736,10 @@ final class SoundProcessingMenu implements SoundProcessingProfiles.UiListener {
                     });
                 cp512.setInfolineTextIdsDisabled(new int[]{ TEXT_SPATIAL_REQUIRED_HINT });
                 rootCp512Item = cp512;
-                cachedRootItems = new MenuItemController[]{ gen, cp20, cp51, cp512 };
+                cachedRootItems = new MenuItemController[]{ gen, cp20, cp51, cp512, diag };
             } else {
                 rootCp512Item = null;
-                cachedRootItems = new MenuItemController[]{ gen, cp20, cp51 };
+                cachedRootItems = new MenuItemController[]{ gen, cp20, cp51, diag };
             }
         }
         addCachedItems(cachedRootItems);
@@ -774,6 +864,51 @@ final class SoundProcessingMenu implements SoundProcessingProfiles.UiListener {
             cachedCp512Items = new MenuItemController[]{ hbm, cm, centre, rear };
         }
         addCachedItems(cachedCp512Items);
+    }
+
+    private static int[] diagChannelChoiceTextIds(int count) {
+        if (count >= 8) {
+            return new int[]{
+                TEXT_DIAG_CH_FL, TEXT_DIAG_CH_FR, TEXT_DIAG_CH_C, TEXT_DIAG_CH_LFE,
+                TEXT_DIAG_CH_LS, TEXT_DIAG_CH_RS, TEXT_DIAG_CH_TFL, TEXT_DIAG_CH_TFR
+            };
+        }
+        if (count >= 6) {
+            return new int[]{
+                TEXT_DIAG_CH_FL, TEXT_DIAG_CH_FR, TEXT_DIAG_CH_C, TEXT_DIAG_CH_LFE,
+                TEXT_DIAG_CH_LS, TEXT_DIAG_CH_RS
+            };
+        }
+        return new int[]{ TEXT_DIAG_CH_FL, TEXT_DIAG_CH_FR };
+    }
+
+    private static int[] diagFreqChoiceTextIds() {
+        return new int[]{
+            TEXT_DIAG_F_70, TEXT_DIAG_F_250, TEXT_DIAG_F_500, TEXT_DIAG_F_1000,
+            TEXT_DIAG_F_2000, TEXT_DIAG_F_3500, TEXT_DIAG_F_5000, TEXT_DIAG_F_8000
+        };
+    }
+
+    private void buildDiagPage() {
+        if (cachedDiagItems == null) {
+            int count = SoundProcessingProfiles.getDetectedSpeakerChannelCount();
+            MenuItemController testOn = createCheckboxRow(SoundControlUi.MODEL_DIAG_TEST_ON,
+                TEXT_DIAG_TEST_ON, TEXT_DIAG_TEST_ON_HINT, INTERNAL_ID_DIAG_ON);
+            SoundControlUi.registerScreenView(screen, SoundControlUi.MODEL_DIAG_TEST_ON, testOn);
+
+            MenuItemController ch = createComboRow(SoundControlUi.MODEL_DIAG_CHANNEL,
+                TEXT_DIAG_SPEAKER, diagChannelChoiceTextIds(count),
+                TEXT_DIAG_SPEAKER_HINT, INTERNAL_ID_DIAG_CH);
+            SoundControlUi.registerScreenView(screen, SoundControlUi.MODEL_DIAG_CHANNEL, ch);
+
+            MenuItemController freq = createComboRow(SoundControlUi.MODEL_DIAG_FREQUENCY,
+                TEXT_DIAG_FREQ, diagFreqChoiceTextIds(),
+                TEXT_DIAG_FREQ_HINT, INTERNAL_ID_DIAG_FREQ);
+            SoundControlUi.registerScreenView(screen, SoundControlUi.MODEL_DIAG_FREQUENCY, freq);
+
+            cachedDiagItems = new MenuItemController[]{ testOn, ch, freq };
+        }
+        addCachedItems(cachedDiagItems);
     }
 
     void syncCurrentPageEnabledStates() {
@@ -959,6 +1094,7 @@ final class SoundProcessingMenu implements SoundProcessingProfiles.UiListener {
                     disconnectResetPending = false;
                     if (isScreenConnected()) return;
                     if (page != PAGE_EFFECTS) {
+                        SoundProcessingProfiles.stopSpeakerTest();
                         if (page == PAGE_SURROUND_ROTARY) {
                             closeSurroundRotaryOverlay();
                         }

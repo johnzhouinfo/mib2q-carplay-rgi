@@ -155,6 +155,8 @@
 #define CMD_APPLINKS_REFRESH    0x011F  /* [u8 mode=1] or ASCII bundleID icon  */
 #define CMD_AUDIO_TYPE_ACK      0x0120  /* binary [u8 dsiAudioType]: Java      */
                                         /* responseUpdateMainAudioType ACK     */
+#define CMD_SPEAKER_TEST        0x0121  /* binary [u8 enable 0/1][u8 ch 0..7]  */
+                                        /* [u16 LE freqHz] diagnostic tone     */
 /* NOTE: dispatchable inbound types must be < MAX_TYPES in bus.c (grown to      */
 /* cover this 0x11x..0x12x block).                                              */
 

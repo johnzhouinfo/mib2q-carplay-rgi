@@ -128,6 +128,31 @@ static void audio_cfg_on_cmd(uint16_t type, uint8_t flags, const uint8_t *payloa
              h20, h51);
 }
 
+static void speaker_test_on_cmd(uint16_t type, uint8_t flags, const uint8_t *payload, uint32_t len, void *ctx)
+{
+    int enable;
+    unsigned channel = 0u;
+    unsigned freqHz = 1000u;
+    (void)type; (void)flags; (void)ctx;
+    if (len < 1u) {
+        LOG_WARN(LOG_MODULE, "CMD_SPEAKER_TEST rejected len=%u", (unsigned)len);
+        return;
+    }
+    enable = payload[0] ? 1 : 0;
+    if (enable) {
+        if (len < 4u || payload[1] >= 8u) {
+            LOG_WARN(LOG_MODULE, "CMD_SPEAKER_TEST rejected len=%u ch=%u",
+                     (unsigned)len, len > 1u ? (unsigned)payload[1] : 0u);
+            return;
+        }
+        channel = (unsigned)payload[1];
+        freqHz = (unsigned)payload[2] | ((unsigned)payload[3] << 8);
+    }
+    spa_audio_set_speaker_test(enable, channel, freqHz);
+    LOG_WARN(LOG_MODULE, "speaker test %s ch=%u freq=%uHz (from CarplayBus)",
+             enable ? "on" : "off", channel, freqHz);
+}
+
 static void upmix_init(void)
 {
     bus_set_sticky(EVT_AUDIO_FORMAT, true);
@@ -136,6 +161,7 @@ static void upmix_init(void)
     bus_on(CMD_SPATIAL, spatial_on_cmd, NULL);
     bus_on(CMD_AUDIO_CFG, audio_cfg_on_cmd, NULL);
     bus_on(CMD_AUDIO_TYPE_ACK, audio_type_ack_on_cmd, NULL);
+    bus_on(CMD_SPEAKER_TEST, speaker_test_on_cmd, NULL);
     spa_audio_set_hmi_ack_ready_fn(audio_ack_bus_ready);
     spa_audio_format_set_notifier(audio_format_to_bus);
     LOG_WARN(LOG_MODULE, "audio ctrl listeners registered (defaults: upmix=%s spatial=%d h20=%d h51=%d)%s",
@@ -148,8 +174,10 @@ static void upmix_init(void)
 
 static void upmix_shutdown(void)
 {
+    spa_audio_set_speaker_test(0, 0u, 0u);
     spa_audio_format_set_notifier(NULL);
     spa_audio_set_hmi_ack_ready_fn(NULL);
+    bus_off(CMD_SPEAKER_TEST);
     bus_off(CMD_AUDIO_TYPE_ACK);
     bus_off(CMD_AUDIO_CFG);
     bus_off(CMD_UPMIX);
