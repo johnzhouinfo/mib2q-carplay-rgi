@@ -236,21 +236,21 @@ public final class CarPlaySettingsAvailabilityTest {
                 "card defaults off and disables its options including small view");
             vehicleCard.itemSelected(3, 0);
             check(top.isEnabled() && bottom.isEnabled() && smallScreen.isEnabled()
-                && CarPlaySettingsUi.getVehicleCardPosition() == 3 && storedSettings.get(1049) == 3,
+                && CarPlaySettingsUi.getVehicleCardPosition() == 3 && storedSettings.get(1053) == 3,
                 "right placement is applied and stored");
             vehicleCardSmallScreen.itemSelected(1, 0);
-            check(CarPlaySettingsUi.isVehicleCardSmallScreenEnabled() && storedSettings.get(1048) == 1,
+            check(CarPlaySettingsUi.isVehicleCardSmallScreenEnabled() && storedSettings.get(1052) == 1,
                 "small view toggle can be enabled and saved");
             vehicleCardSmallScreen.itemSelected(0, 0);
-            check(!CarPlaySettingsUi.isVehicleCardSmallScreenEnabled() && storedSettings.get(1048) == 0,
+            check(!CarPlaySettingsUi.isVehicleCardSmallScreenEnabled() && storedSettings.get(1052) == 0,
                 "small view toggle can be disabled and saved");
-            int[] visibleFields = {2501504, 2501606, 2501607, 2501608, 2501609, 2501610, 2501611, 2501603, 2501604};
+            int[] visibleFields = {2501504, 2501610, 2501611, 2501612, 2501613, 2501614, 2501615, 2501607, 2501608};
             check(java.util.Arrays.equals(top.getTextIds(), visibleFields)
                 && java.util.Arrays.equals(bottom.getTextIds(), visibleFields), "both rows expose only the supported fields");
             vehicleCardTop.itemSelected(5, 0); // speed
             vehicleCardBottom.itemSelected(6, 0); // fuel
-            check(CarPlaySettingsUi.getVehicleCardTop() == VehicleDataModule.CARD_SPEED && storedSettings.get(1050) == 8 &&
-                CarPlaySettingsUi.getVehicleCardBottom() == VehicleDataModule.CARD_FUEL && storedSettings.get(1047) == 9,
+            check(CarPlaySettingsUi.getVehicleCardTop() == VehicleDataModule.CARD_SPEED && storedSettings.get(1054) == 8 &&
+                CarPlaySettingsUi.getVehicleCardBottom() == VehicleDataModule.CARD_FUEL && storedSettings.get(1051) == 9,
                 "speed and fuel are selected and saved independently");
             invoke(null,"loadVehicleCardRows",new Class[0]);
             check(CarPlaySettingsUi.getVehicleCardTop() == VehicleDataModule.CARD_SPEED &&
@@ -446,30 +446,30 @@ public final class CarPlaySettingsAvailabilityTest {
         CarPlaySettingsUi.selectAltLayout(CarPlaySettingsUi.ALT_LAYOUT_LEFT);
         check(!notice.isVisible(), "no notice while vehicle card is off");
         vehicleCard.itemSelected(1, 0);
-        check(notice.isVisible() && notice.getLabelId() == 2501617,
+        check(notice.isVisible() && notice.getLabelId() == 2501621,
             "same-side settings must show planned move right even before navigation and with other focus");
         CarPlaySettingsUi.showVehicleCardAvoidance(3);
         CarPlaySettingsUi.showVehicleCardAvoidance(3);
-        check(events.size() == 1 && notice.getLabelId() == 2501617,
+        check(events.size() == 1 && notice.getLabelId() == 2501621,
             "passive vehicle updates should queue once and touch no widget off the HMI thread");
         drain();
-        check(notice.isVisible() && notice.getLabelId() == 2501614, "active navigation must show actual temporary right");
-        check(vehicleCard.getValue() == 1 && storedSettings.get(1049) == 1, "avoidance must keep the saved left choice");
+        check(notice.isVisible() && notice.getLabelId() == 2501618, "active navigation must show actual temporary right");
+        check(vehicleCard.getValue() == 1 && storedSettings.get(1053) == 1, "avoidance must keep the saved left choice");
         CarPlaySettingsUi.showVehicleCardAvoidance(0);
         drain();
-        check(notice.isVisible() && notice.getLabelId() == 2501615, "compact pause must replace the position notice");
+        check(notice.isVisible() && notice.getLabelId() == 2501619, "compact pause must replace the position notice");
         CarPlaySettingsUi.showVehicleCardAvoidance(3);
         CarPlaySettingsUi.showVehicleCardAvoidance(-1);
         drain();
-        check(notice.isVisible() && notice.getLabelId() == 2501617,
+        check(notice.isVisible() && notice.getLabelId() == 2501621,
             "route end must keep the planned notice while the chosen positions still conflict");
         CarPlaySettingsUi.selectAltLayout(CarPlaySettingsUi.ALT_LAYOUT_RIGHT);
         check(!notice.isVisible(), "notice hides as soon as the chosen positions no longer conflict");
         vehicleCard.itemSelected(3, 0);
-        check(notice.isVisible() && notice.getLabelId() == 2501616, "right-side conflict plans a move left");
+        check(notice.isVisible() && notice.getLabelId() == 2501620, "right-side conflict plans a move left");
         CarPlaySettingsUi.showVehicleCardAvoidance(1);
         drain();
-        check(notice.isVisible() && notice.getLabelId() == 2501613, "temporary left status appears during navigation");
+        check(notice.isVisible() && notice.getLabelId() == 2501617, "temporary left status appears during navigation");
         CarPlaySettingsUi.showVehicleCardAvoidance(-1);
         drain();
         check(f.menu.getFocusedIndex().equals(new MenuItemIndex(1, 0)), "the notice must not change menu focus");
