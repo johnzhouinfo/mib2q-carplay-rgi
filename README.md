@@ -283,9 +283,7 @@ Check your equipment and full software version under **Version information**. Th
 | **US** — North America | `MHI2Q_US_AUG22_P5087`, `MHI2Q_US_AUG22_P5145` |
 | **ER** — Europe / RoW | `MHI2Q_ER_AUG22_P5092`, `MHI2Q_ER_AUG22_P5152` |
 | **JP** — Japan | `MHI2Q_JP_AUG22_P1017` |
-| **CN** — China | `MHI2Q_CN_AUG22_K1004`, `MHI2Q_CN_AUG22_P1301`, `MHI2Q_CN_AUG22_P1404` |
-
-**China P1301.** The Java patch passed checks against the reconstructed MU1301 factory library. Wireless operation on this train still needs confirmation in a car.
+| **CN** — China | `MHI2Q_CN_AUG22_K1004`, `MHI2Q_CN_AUG22_P1002`, `MHI2Q_CN_AUG22_P1301`, `MHI2Q_CN_AUG22_P1404` |
 
 On an unlisted Audi MHI2Q train, the first run stops with a warning. A second run before rebooting proceeds at your own risk. Binary patches still verify their targets and skip mismatched components. The installer always requires a readable Audi MHI2Q firmware ID.
 

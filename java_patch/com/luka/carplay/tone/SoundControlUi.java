@@ -115,11 +115,15 @@ public final class SoundControlUi {
 
     private static final int SCREEN_SOUND_MAIN = 1000005;
     private static final int SCREEN_SOUND_EFFECTS = 1000006;
+    private static final int SCREEN_WC_MAIN = 1000068;
     private static final int MODEL_SOUND_FIRST_ROW = 1000018;      // first row of Sound: finds its menu
     private static final int EVENT_SOUND_EFFECTS = 1000012;        // stock submenu row: fonts and arrow
     public static final int EVENT_CARPLAY_SETTINGS = 2500228;      // SMEventConnectivity.RD_CM_OPT_ABOUT_CAR_PLAY
     public static final int TEXT_CARPLAY_SETTINGS = 1001008;       // tone table slot 1008 in lang_data.zip
     private static final int INTERNAL_ID_CARPLAY = 1009911;
+    private static final int INTERNAL_ID_WIRED_REMINDER = 1009912;
+    private static final int TEXT_WIRED_REMINDER_ONLY = 2501596;      // CarPlaySettingsUi.TEXT_WIRED_REMINDER_ONLY
+    private static final int TEXT_WIRED_REMINDER_ONLY_HINT = 2501597; // CarPlaySettingsUi.TEXT_WIRED_REMINDER_ONLY_HINT
     public static final int TEXT_SURROUND_LABEL = 1001006; // tone table slot 1006 in lang_data.zip
     public static final int TEXT_SURROUND_HINT  = 1001007; // tone table slot 1007 in lang_data.zip
     private static final int INTERNAL_ID = 1009910;        // focus-restore key, unique in the menu
@@ -503,36 +507,7 @@ public final class SoundControlUi {
     }
 
     static void registerScreenView(AbstractScreenWidget screen, int modelId, HMIView item) {
-        int[] ids = screen.getViewIDs();
-        if (ids == null) ids = new int[0];
-        for (int k = 0; k < ids.length; k++) {
-            if (ids[k] == modelId) {
-                HMIView[][] existing = new HMIView[ids.length][];
-                for (int m = 0; m < ids.length; m++) {
-                    existing[m] = (m == k) ? new HMIView[]{item} : screen.findViews(ids[m]);
-                }
-                screen.setViews(ids, existing);
-                return;
-            }
-        }
-        HMIView[][] views = new HMIView[ids.length + 1][];
-        int[] nids = new int[ids.length + 1];
-        int o = 0;
-        boolean placed = false;
-        for (int k = 0; k < ids.length; k++) {
-            if (!placed && ids[k] > modelId) {
-                nids[o] = modelId;
-                views[o++] = new HMIView[]{item};
-                placed = true;
-            }
-            nids[o] = ids[k];
-            views[o++] = screen.findViews(ids[k]);
-        }
-        if (!placed) {
-            nids[o] = modelId;
-            views[o] = new HMIView[]{item};
-        }
-        screen.setViews(nids, views);
+        CarPlaySettingsUi.registerScreenViewPublic(screen, modelId, item);
     }
 
     /** The same path as the owner's click (the stock listener sends the command), queued on the HMI thread. */
@@ -1159,6 +1134,10 @@ public final class SoundControlUi {
                 try { addSurroundRow(s, terminal); } catch (Throwable t) { /* stock screen unchanged on error */ }
             } else if (id == SCREEN_SOUND_MAIN) {
                 try { addCarPlaySettingsRow(s); } catch (Throwable t) { /* stock screen unchanged on error */ }
+            } else if (id == SCREEN_WC_MAIN) {
+                try {
+                    CarPlaySettingsUi.attachWiredReminderRow(s, this.getFramework(), terminal, INTERNAL_ID_WIRED_REMINDER);
+                } catch (Throwable t) { /* stock screen unchanged on error */ }
             }
             return s;
         }
@@ -1171,6 +1150,11 @@ public final class SoundControlUi {
         }
 
         public String getText(int id) {
+            if (id == TEXT_WIRED_REMINDER_ONLY || id == TEXT_WIRED_REMINDER_ONLY_HINT) {
+                try {
+                    return CarPlaySettingsUi.resolveWiredReminderText(id);
+                } catch (Throwable t) { /* fall through to stock */ }
+            }
             String s = super.getText(id);
             if (s == null || s.length() == 0) {
                 if (SoundProcessingMenu.handlesText(id)) return SoundProcessingMenu.getText(id);
@@ -1182,6 +1166,9 @@ public final class SoundControlUi {
         }
 
         public int getTextStatus(int id) {
+            if (id == TEXT_WIRED_REMINDER_ONLY || id == TEXT_WIRED_REMINDER_ONLY_HINT) {
+                return 8;
+            }
             int st = super.getTextStatus(id);
             if (st == 0 && (SoundProcessingMenu.handlesText(id)
                     || id == TEXT_SURROUND_LABEL || id == TEXT_SURROUND_HINT || id == TEXT_CARPLAY_SETTINGS)) {

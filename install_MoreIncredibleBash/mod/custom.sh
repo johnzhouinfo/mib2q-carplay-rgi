@@ -212,6 +212,116 @@ check_usb_coding() {
     esac
 }
 
+# 5F long coding bytes 0..2 at E2P 0xF1..0xF3 (CodingImpl / CarCodingHelper):
+#   byte 0 low nibble  = carBrand (1 = Audi)
+#   byte 1 low nibble  = carClass, high nibble = carGeneration
+#   byte 2 low nibble  = carDerivate, high nibble = carDerivateSupplement (5=S, 6=RS)
+E2P_CAR_READ=${E2P_CAR_READ:-"on -f rcc /usr/apps/modifyE2P r F1 3"}
+read_car_name() {
+    CAR_NAME=Audi
+    CAR_CODING_HEX=
+    _cout=/tmp/carplay_e2p_car.$$
+    $E2P_CAR_READ > "$_cout" 2>/dev/null &
+    _cp=$!; _ci=0; _crc=0
+    while kill -0 "$_cp" 2>/dev/null && [ "$_ci" -lt 10 ]; do
+        sleep 1 & _cs=$!; wait "$_cs" 2>/dev/null || true
+        _ci=$((_ci + 1))
+    done
+    if kill -0 "$_cp" 2>/dev/null; then
+        kill "$_cp" 2>/dev/null || true
+        sleep 1
+        kill -9 "$_cp" 2>/dev/null || true
+        wait "$_cp" 2>/dev/null || true
+        rm -f "$_cout"
+        return 0
+    fi
+    wait "$_cp" 2>/dev/null || _crc=$?
+    if [ "$_crc" -ne 0 ]; then
+        rm -f "$_cout"
+        return 0
+    fi
+    _cfound=0; _cb0=; _cb1=; _cb2=
+    while read -r _caddr _crest || [ -n "${_caddr:-}" ]; do
+        case $_caddr in
+            0x*|0X*)
+                _ca=${_caddr#??}; _ca=${_ca%:}
+                while :; do case $_ca in 0?*) _ca=${_ca#0} ;; *) break ;; esac; done
+                case $_ca in
+                    f1|F1)
+                        _cn=0; _cbad=0
+                        _crest=${_crest%"$(printf '\r')"}
+                        for _ctok in $_crest; do
+                            _ctok=${_ctok%"$(printf '\r')"}
+                            while [ -n "$_ctok" ]; do
+                                _cb=${_ctok%"${_ctok#??}"}
+                                [ "${#_cb}" -eq 2 ] || { _cbad=1; break; }
+                                _ctok=${_ctok#??}
+                                case $_cb in
+                                    [0-9a-fA-F][0-9a-fA-F])
+                                        _cn=$((_cn + 1))
+                                        case $_cn in
+                                            1) _cb0=$_cb ;;
+                                            2) _cb1=$_cb ;;
+                                            3) _cb2=$_cb ;;
+                                            *) _cbad=1; break ;;
+                                        esac ;;
+                                    *) _cbad=1; break ;;
+                                esac
+                            done
+                            [ "$_cbad" -eq 0 ] || break
+                        done
+                        if [ "$_cbad" -eq 0 ] && [ "$_cn" -eq 3 ]; then
+                            _cfound=$((_cfound + 1))
+                        else
+                            _cfound=2; break
+                        fi ;;
+                esac ;;
+        esac
+    done < "$_cout"
+    rm -f "$_cout"
+    [ "$_cfound" -eq 1 ] || return 0
+    CAR_CODING_HEX="$_cb0 $_cb1 $_cb2"
+    _cbrand=${_cb0#?}
+    _cgen=${_cb1%?}; _ccls=${_cb1#?}
+    _csub=${_cb2%?}; _cder=${_cb2#?}
+    [ "$_cbrand" = 1 ] || return 0
+    case "$_ccls:$_cgen:$_cder:$_csub" in
+        2:7:6:5)                   CAR_NAME="Audi SQ2" ;;
+        2:7:6:*)                   CAR_NAME="Audi Q2" ;;
+        3:3:4:5|3:3:5:5)           CAR_NAME="Audi TTS" ;;
+        3:3:4:6|3:3:5:6)           CAR_NAME="Audi TT RS" ;;
+        3:3:4:*|3:3:5:*)           CAR_NAME="Audi TT" ;;
+        3:7:0:5|3:7:1:5|3:7:3:5|3:7:5:5) CAR_NAME="Audi S3" ;;
+        3:7:0:6|3:7:1:6|3:7:3:6|3:7:5:6) CAR_NAME="Audi RS3" ;;
+        3:7:0:*|3:7:1:*|3:7:3:*|3:7:5:*) CAR_NAME="Audi A3" ;;
+        3:*:6:5)                   CAR_NAME="Audi SQ3" ;;
+        3:*:6:6)                   CAR_NAME="Audi RS Q3" ;;
+        3:*:6:*)                   CAR_NAME="Audi Q3" ;;
+        4:2:6:5)                   CAR_NAME="Audi SQ5" ;;
+        4:2:6:*)                   CAR_NAME="Audi Q5" ;;
+        4:9:1:5|4:9:2:5)           CAR_NAME="Audi S4" ;;
+        4:9:1:6|4:9:2:6)           CAR_NAME="Audi RS4" ;;
+        4:9:1:*|4:9:2:*)           CAR_NAME="Audi A4" ;;
+        4:9:3:5|4:9:4:5|4:9:5:5)   CAR_NAME="Audi S5" ;;
+        4:9:3:6|4:9:4:6|4:9:5:6)   CAR_NAME="Audi RS5" ;;
+        4:9:3:*|4:9:4:*|4:9:5:*)   CAR_NAME="Audi A5" ;;
+        5:*:1:5|5:*:2:5)           CAR_NAME="Audi S6" ;;
+        5:*:1:6|5:*:2:6)           CAR_NAME="Audi RS6" ;;
+        5:*:1:*|5:*:2:*)           CAR_NAME="Audi A6" ;;
+        5:*:3:5)                   CAR_NAME="Audi S7" ;;
+        5:*:3:6)                   CAR_NAME="Audi RS7" ;;
+        5:*:3:*)                   CAR_NAME="Audi A7" ;;
+        6:*:*:5)                   CAR_NAME="Audi S8" ;;
+        6:*:*:*)                   CAR_NAME="Audi A8" ;;
+        7:2:4:*|7:2:5:*)           CAR_NAME="Audi R8" ;;
+        7:3:6:5)                   CAR_NAME="Audi SQ7" ;;
+        7:3:6:*)                   CAR_NAME="Audi Q7" ;;
+        7:3:3:5)                   CAR_NAME="Audi SQ8" ;;
+        7:3:3:6)                   CAR_NAME="Audi RS Q8" ;;
+        7:3:3:*)                   CAR_NAME="Audi Q8" ;;
+    esac
+}
+
 train_field() {
     t=${TRAIN:-}; i=1
     while [ $i -lt "$1" ]; do case $t in *_*) t=${t#*_} ;; *) t= ;; esac; i=$((i+1)); done
@@ -227,7 +337,7 @@ java_jar() {
 
 train_verified() {
     case $TRAIN in
-        MHI2Q_US_AUG22_P5087|MHI2Q_US_AUG22_P5145|MHI2Q_ER_AUG22_P5092|MHI2Q_ER_AUG22_P5152|MHI2Q_JP_AUG22_P1017|MHI2Q_CN_AUG22_K1004|MHI2Q_CN_AUG22_P1301|MHI2Q_CN_AUG22_P1404) return 0 ;;
+        MHI2Q_US_AUG22_P5087|MHI2Q_US_AUG22_P5145|MHI2Q_ER_AUG22_P5092|MHI2Q_ER_AUG22_P5152|MHI2Q_JP_AUG22_P1017|MHI2Q_CN_AUG22_K1004|MHI2Q_CN_AUG22_P1002|MHI2Q_CN_AUG22_P1301|MHI2Q_CN_AUG22_P1404) return 0 ;;
     esac
     return 1
 }
@@ -298,6 +408,12 @@ gate_audio() {
     fi
     sds_ext_recog=0
     [ "$(train_field 2)" = ER ] && sds_ext_recog=1
+    read_car_name
+    if [ -n "${CAR_CODING_HEX:-}" ]; then
+        echo "  Vehicle name (5F coding 0xF1=$CAR_CODING_HEX): $CAR_NAME"
+    else
+        echo "  Vehicle name (5F coding 0xF1): unreadable -> $CAR_NAME"
+    fi
     [ -f "$ENV_FILE" ] || { echo "  WARN no $ENV_FILE to update audio profile"; return 0; }
     tmp=$ENV_FILE.carplay-new.$$
     : > "$tmp" || { echo "FAILED create $tmp"; return 1; }
@@ -305,6 +421,7 @@ gate_audio() {
         case $line in
             "export AUDIO_AMP_MODE="*) line="export AUDIO_AMP_MODE=$amp_mode" ;;
             "export SDS_EXT_RECOGNIZER="*) line="export SDS_EXT_RECOGNIZER=$sds_ext_recog" ;;
+            "export CP_VEHICLE_DISPLAY_NAME="*) line="export CP_VEHICLE_DISPLAY_NAME=\"\${CP_VEHICLE_DISPLAY_NAME:-$CAR_NAME}\"" ;;
         esac
         printf '%s\n' "$line"
     done < "$ENV_FILE" > "$tmp" || { rm -f "$tmp"; return 1; }
@@ -312,6 +429,9 @@ gate_audio() {
         { rm -f "$tmp"; echo "FAILED: missing AUDIO_AMP_MODE in $ENV_FILE"; return 1; }
     if [ "$(grep -c '^export SDS_EXT_RECOGNIZER=' "$tmp")" = 0 ]; then
         printf 'export SDS_EXT_RECOGNIZER=%s\n' "$sds_ext_recog" >> "$tmp" || { rm -f "$tmp"; return 1; }
+    fi
+    if [ "$(grep -c '^export CP_VEHICLE_DISPLAY_NAME=' "$tmp")" = 0 ]; then
+        printf 'export CP_VEHICLE_DISPLAY_NAME="${CP_VEHICLE_DISPLAY_NAME:-%s}"\n' "$CAR_NAME" >> "$tmp" || { rm -f "$tmp"; return 1; }
     fi
     chmod 644 "$tmp" && mv -f "$tmp" "$ENV_FILE" || { rm -f "$tmp"; echo "FAILED activate $ENV_FILE"; return 1; }
 }
@@ -351,6 +471,43 @@ apply_binpatch_opt() {
     case $? in 0|2|3) return 0 ;; *) return 1 ;; esac
 }
 
+# Read-only preflight when SI_BIN has no .carplay-stock yet: refuse already-modified
+# binaries unless a verifiable stock source (.usb-replug-stock or unique legacy 4-byte
+# re-arm site) can produce a clean .carplay-stock backup.
+check_si_live_preflight() {
+    if [ -L "$SI_BIN" ] || [ -L "$SI_BIN.usb-replug-stock" ]; then
+        echo "FAILED: refusing symlink for $SI_BIN or $SI_BIN.usb-replug-stock. Files preserved."
+        return 1
+    fi
+    if [ -e "$SI_BIN.carplay-stock" ] || [ -L "$SI_BIN.carplay-stock" ]; then
+        return 0
+    fi
+    [ -f "$SI_BIN" ] || return 0
+    find_mp || return 0
+    "$mp" -X heapsize=32M "$RES/stock_guard.py" --preflight-si "$SI_BIN" || {
+        echo "FAILED: $SI_BIN is already modified without a verifiable stock backup. Files preserved."
+        return 1
+    }
+    return 0
+}
+
+backup_si_stock() {
+    [ -e "$SI_BIN.carplay-stock" ] && return 0
+    if [ -L "$SI_BIN" ] || [ -L "$SI_BIN.usb-replug-stock" ]; then
+        echo "FAILED backup $SI_BIN.carplay-stock (refusing symlink)"
+        return 1
+    fi
+    find_mp || { echo "FAILED: cannot create stock backup for $SI_BIN (no micropython)"; return 1; }
+    _btmp=$SI_BIN.carplay-stock.tmp.$$
+    rm -f "$_btmp"
+    "$mp" -X heapsize=32M "$RES/stock_guard.py" --make-si-stock "$SI_BIN" "$_btmp" &&
+        chmod 755 "$_btmp" && mv -f "$_btmp" "$SI_BIN.carplay-stock" || {
+        rm -f "$_btmp"
+        echo "FAILED backup $SI_BIN.carplay-stock"
+        return 1
+    }
+}
+
 patch_si() {
     [ -f "$SI_BIN" ] || { echo "  WARN no $SI_BIN"; return 0; }
     if find_mp && [ -d "$RES/wireless" ] && [ -f "$RES/wireless_install.py" ]; then
@@ -359,7 +516,24 @@ patch_si() {
             return 0
         fi
     fi
-    apply_binpatch_opt smartphone_integrator "$SI_BIN" 755 "USB reconnect fix"
+    find_mp || { echo "  WARN no M.I.B. micropython - $SI_BIN stays stock"; return 0; }
+    rm -f "$SI_BIN.carplay-new"
+    "$mp" -X heapsize=8M "$RES/binpatch.py" smartphone_integrator "$SI_BIN" "$SI_BIN.carplay-new" >/dev/null; rc=$?
+    case $rc in
+        0) backup_si_stock || { rm -f "$SI_BIN.carplay-new"; return 1; }
+           chmod 755 "$SI_BIN.carplay-new" && mv -f "$SI_BIN.carplay-new" "$SI_BIN" || {
+               rm -f "$SI_BIN.carplay-new"; echo "FAILED activate $SI_BIN"; return 1
+           }
+           echo "  $SI_BIN (USB reconnect fix patched in)"
+           return 0 ;;
+        3) rm -f "$SI_BIN.carplay-new"
+           [ -e "$SI_BIN.carplay-stock" ] || backup_si_stock || return 1
+           echo "  $SI_BIN already has USB reconnect fix"
+           return 0 ;;
+        *) rm -f "$SI_BIN.carplay-new"
+           echo "  WARN $SI_BIN stays stock (USB reconnect fix unsupported on this firmware)"
+           return 0 ;;
+    esac
 }
 
 patch_airplay_decoder() { apply_binpatch_opt airplay_decoder "$AIRPLAY_LIB" 755 "depth-2 decoder queues"; }
@@ -965,7 +1139,7 @@ patch_wireless() {
     bt_had_backup=0; [ -e "$BT_BIN.carplay-stock" ] && bt_had_backup=1
     si_had_backup=0; [ -e "$SI_BIN.carplay-stock" ] && si_had_backup=1
     backup_once "$BT_BIN" "$BT_BIN.carplay-stock" || { rm -f "$BT_BIN.carplay-new"; return 1; }
-    backup_once "$SI_BIN" "$SI_BIN.carplay-stock" || {
+    backup_si_stock || {
         [ "$bt_had_backup" = 0 ] && rm -f "$BT_BIN.carplay-stock"
         rm -f "$BT_BIN.carplay-new"
         return 1
@@ -1217,7 +1391,9 @@ install)
         echo "FAILED: this patch is for Audi MHI2Q units only - nothing was changed"
         rm -f "$LIST"; exit 1
     fi
+    repair_legacy_si_stock || { rm -f "$LIST"; exit 1; }
     check_stock || { rm -f "$LIST"; exit 1; }
+    check_si_live_preflight || { rm -f "$LIST"; exit 1; }
     if ! train_verified; then
         if [ ! -f "$OLD_FW_MARK" ]; then
             : > "$OLD_FW_MARK"
@@ -1234,7 +1410,8 @@ UPDATE THE HEAD UNIT TO THE LATEST
 FIRMWARE FOR YOUR REGION FIRST:
   MHI2Q_US_AUG22_P5087 (MU1316)
   MHI2Q_ER_AUG22_P5092 / P5152 (MU1329)
-  MHI2Q_CN_AUG22_K1004 (MU1003) / P1301 (MU1301) / P1404 (MU1404)
+  MHI2Q_CN_AUG22_K1004 (MU1003) / P1002 (MU1002)
+  MHI2Q_CN_AUG22_P1301 (MU1301) / P1404 (MU1404)
   MHI2Q_JP_AUG22_P1017 (MU1017)
 
 ON OLDER FIRMWARE THE MMI CAN STAY
@@ -1414,6 +1591,7 @@ reset-pairings)
 
 uninstall)
     read_train
+    repair_legacy_si_stock || { rm -f "$LIST"; exit 1; }
     check_stock || { rm -f "$LIST"; exit 1; }
     RESTORE_FAIL=0
     # Restore stock SI first before uninstall_wireless removes $SI_WIRELESS_DIR.

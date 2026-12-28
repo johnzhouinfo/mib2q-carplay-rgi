@@ -263,6 +263,18 @@ impl LinkEngine {
         self.writable
     }
 
+    /// True when the next `send()` would queue instead of transmitting immediately
+    /// (link not in `Normal`, packets already queued, or transmit window full).
+    pub fn has_tx_backpressure(&self) -> bool {
+        self.state != LinkState::Normal
+            || !self.queued_packets.is_empty()
+            || distance(self.sent_psn, self.last_sent_acknowledged_psn) > self.lsp.max_outgoing as u16
+    }
+
+    pub fn queued_len(&self) -> usize {
+        self.queued_packets.len()
+    }
+
     pub fn take_output(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.output)
     }
@@ -577,9 +589,17 @@ impl LinkEngine {
         if self.state == LinkState::Negotiate {
             self.state = LinkState::Normal;
             self.negotiate_deadline = None;
+            self.last_sent_acknowledged_psn = Some(num);
             self.set_writable(true);
+        } else if self.lsp.max_retransmissions > 0 {
+            self.last_sent_acknowledged_psn = Some(num);
+        } else {
+            // Negotiated zero-retransmit mode accounts each transmitted packet as
+            // acknowledged immediately in send_packet(). Do not let an older
+            // piggyback ACK from crossed peer traffic rewind progress behind
+            // self.sent_psn and stall subsequent replies in queued_packets.
+            self.last_sent_acknowledged_psn = Some(self.sent_psn);
         }
-        self.last_sent_acknowledged_psn = Some(num);
 
         let mut rearmed = false;
         while let Some(first) = self.unack_packets.first() {

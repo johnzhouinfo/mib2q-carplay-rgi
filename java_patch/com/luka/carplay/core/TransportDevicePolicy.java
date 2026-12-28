@@ -8,9 +8,14 @@ import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.InputStreamReader;
+import java.lang.ref.WeakReference;
+import java.util.ArrayList;
 import java.util.Hashtable;
 import de.audi.app.terminalmode.IContext;
 import de.audi.app.terminalmode.device.TMDevice;
+import de.audi.app.terminalmode.device.TMDeviceID;
+import de.audi.atip.interapp.terminalmode.DefaultTerminalModeUpdateListener;
+import de.audi.atip.interapp.terminalmode.TerminalModeDevice;
 import de.audi.app.terminalmode.device.TMDeviceControl;
 import de.audi.app.terminalmode.dsi.carplay.CarplayDSILifecycleController;
 import de.audi.atip.utils.generics.GIterator;
@@ -40,6 +45,7 @@ public final class TransportDevicePolicy {
     private static Hashtable cachedDigestToBtKey = new Hashtable();
     private static final Hashtable forgottenTombstones = new Hashtable();
     private static final long FORGOTTEN_TOMBSTONE_MS = 15000L;
+    private static final int MAX_FORGOTTEN_TOMBSTONES = 64;
     private static volatile TMDevice activeDeviceForTest;
     private static volatile boolean activeDeviceTestOverride;
 
@@ -403,6 +409,134 @@ public final class TransportDevicePolicy {
         return addr != null && isWirelessAddress(addr);
     }
 
+    private static final Object REMINDER_LOCK = new Object();
+    private static WeakReference lastReminderListener;
+    private static TerminalModeDevice lastReminderDevice;
+    private static final ArrayList stoppedReminderListeners = new ArrayList();
+
+    private static boolean isStoppedReminderListenerLocked(Object listener) {
+        if (listener == null) return false;
+        boolean found = false;
+        for (int i = stoppedReminderListeners.size() - 1; i >= 0; i--) {
+            WeakReference ref = (WeakReference) stoppedReminderListeners.get(i);
+            Object obj = ref != null ? ref.get() : null;
+            if (obj == null) {
+                stoppedReminderListeners.remove(i);
+            } else if (obj == listener) {
+                found = true;
+            }
+        }
+        return found;
+    }
+
+    private static void markStoppedReminderListenerLocked(Object listener) {
+        if (listener == null || isStoppedReminderListenerLocked(listener)) return;
+        stoppedReminderListeners.add(new WeakReference(listener));
+    }
+
+    /** Clears tracked reminder listener state (tests only). */
+    public static void resetReminderHookState() {
+        synchronized (REMINDER_LOCK) {
+            lastReminderListener = null;
+            lastReminderDevice = null;
+            stoppedReminderListeners.clear();
+        }
+    }
+
+    /** Only the reminder listener treats projection as evidence of a phone left behind.
+     * The independent phone-box and USB/Bluetooth checks remain in the stock handler. */
+    public static boolean activeForPhoneReminder(TerminalModeDevice device) {
+        return activeForPhoneReminder(device, null);
+    }
+
+    /** Hook entry point for ReminderPopupHandler$ReminderTMUpdateListener. Records the live
+     *  listener and active device (weakly, cleared on inactive, ignored once stopped) so toggling
+     *  the "Wired Phone Reminder Only" setting takes effect immediately for an active session. */
+    public static boolean activeForPhoneReminder(TerminalModeDevice device,
+                                                 DefaultTerminalModeUpdateListener listener) {
+        if (listener != null) {
+            synchronized (REMINDER_LOCK) {
+                if (!isStoppedReminderListenerLocked(listener)) {
+                    lastReminderListener = new WeakReference(listener);
+                    lastReminderDevice = (device != null && device.isActive()) ? device : null;
+                }
+            }
+        }
+        if (device == null || !device.isActive()) return false;
+        if (!CarPlaySettingsUi.isWiredReminderOnly()) return true;
+        if (device.getConnectionMethod() != TerminalModeDevice.CONN_METHOD_CARPLAY) return true;
+        Object token = device.getToken();
+        return !(token instanceof TMDeviceID) || !isWirelessAddress(((TMDeviceID)token).address);
+    }
+
+    /** Top-of-method guard for ReminderPopupHandler$ReminderTMUpdateListener.updateActiveDeviceState:
+     *  returns true once stopService() has torn down this listener so a late OSGi callback captured
+     *  before unregister() exits before writing isTerminalModeActive or calling setExtendedPowerState. */
+    public static boolean isReminderListenerStopped(DefaultTerminalModeUpdateListener listener) {
+        if (listener == null) return false;
+        synchronized (REMINDER_LOCK) {
+            return isStoppedReminderListenerLocked(listener);
+        }
+    }
+
+    /** Clears and tombstones tracked reminder listener state on
+     *  WirelessChargingServiceProvider.stopService() (ReminderPopupHandler.deinit), serialized on
+     *  the listener monitor (lock order: listener -> REMINDER_LOCK) so a late OSGi callback
+     *  captured before unregister cannot re-register a stopped handler. */
+    public static void onReminderServiceStopped(Object service) {
+        if (!(service instanceof DefaultTerminalModeUpdateListener)) return;
+        synchronized (service) {
+            synchronized (REMINDER_LOCK) {
+                markStoppedReminderListenerLocked(service);
+                if (lastReminderListener != null && lastReminderListener.get() == service) {
+                    lastReminderListener = null;
+                    lastReminderDevice = null;
+                }
+            }
+        }
+    }
+
+    /** Re-evaluates the live stock ReminderPopupHandler when the wired-only preference changes
+     *  or finishes loading at boot so isTerminalModeActive and extended power stay accurate.
+     *  Serialized on the listener monitor (matching ACC_SYNCHRONIZED on updateActiveDeviceState,
+     *  lock order: listener -> REMINDER_LOCK) so a concurrent disconnect, listener replacement,
+     *  or deinit can never be undone by a stale replay. */
+    public static void onWiredReminderPolicyChanged() {
+        DefaultTerminalModeUpdateListener listener = null;
+        synchronized (REMINDER_LOCK) {
+            if (lastReminderListener != null) {
+                Object ref = lastReminderListener.get();
+                if (ref instanceof DefaultTerminalModeUpdateListener
+                        && !isStoppedReminderListenerLocked(ref)) {
+                    listener = (DefaultTerminalModeUpdateListener) ref;
+                } else {
+                    lastReminderListener = null;
+                    lastReminderDevice = null;
+                }
+            }
+        }
+        if (listener == null) return;
+        synchronized (listener) {
+            TerminalModeDevice device = null;
+            synchronized (REMINDER_LOCK) {
+                if (!isStoppedReminderListenerLocked(listener)
+                        && lastReminderListener != null
+                        && lastReminderListener.get() == listener
+                        && lastReminderDevice != null
+                        && lastReminderDevice.isActive()) {
+                    device = lastReminderDevice;
+                }
+            }
+            if (device != null) {
+                try {
+                    listener.updateActiveDeviceState(device);
+                } catch (Throwable t) {
+                    Log.w(TAG, "live phone reminder policy refresh failed: " + t);
+                }
+            }
+        }
+    }
+
     /** Used by CoMaDeviceSmartphone.getProperties():
      *  - Wired USB / AA / CarLife: preserve stock attached semantics.
      *  - Wireless CarPlay: treat an attached-but-idle peer as disconnected so MMI Connection
@@ -437,8 +571,45 @@ public final class TransportDevicePolicy {
         return null;
     }
 
+    private static void pruneForgottenTombstonesLocked(long now) {
+        if (forgottenTombstones.isEmpty()) return;
+        java.util.Enumeration keys = forgottenTombstones.keys();
+        java.util.Vector expired = null;
+        while (keys.hasMoreElements()) {
+            Object k = keys.nextElement();
+            Long until = (Long) forgottenTombstones.get(k);
+            if (until == null || now >= until.longValue()) {
+                if (expired == null) expired = new java.util.Vector();
+                expired.addElement(k);
+            }
+        }
+        if (expired != null) {
+            for (int i = 0; i < expired.size(); i++) {
+                forgottenTombstones.remove(expired.elementAt(i));
+            }
+        }
+        while (forgottenTombstones.size() > MAX_FORGOTTEN_TOMBSTONES - 3) {
+            Object oldestKey = null;
+            long oldestUntil = Long.MAX_VALUE;
+            java.util.Enumeration rem = forgottenTombstones.keys();
+            while (rem.hasMoreElements()) {
+                Object k = rem.nextElement();
+                Long u = (Long) forgottenTombstones.get(k);
+                long uv = u != null ? u.longValue() : Long.MIN_VALUE;
+                if (oldestKey == null || uv < oldestUntil) {
+                    oldestKey = k;
+                    oldestUntil = uv;
+                }
+            }
+            if (oldestKey == null) break;
+            forgottenTombstones.remove(oldestKey);
+        }
+    }
+
     private static synchronized void markForgotten(String addr, String btKey) {
-        Long until = new Long(System.currentTimeMillis() + FORGOTTEN_TOMBSTONE_MS);
+        long now = System.currentTimeMillis();
+        pruneForgottenTombstonesLocked(now);
+        Long until = new Long(now + FORGOTTEN_TOMBSTONE_MS);
         if (addr != null && addr.length() > 0) {
             String lower = addr.trim().toLowerCase();
             forgottenTombstones.put(lower, until);

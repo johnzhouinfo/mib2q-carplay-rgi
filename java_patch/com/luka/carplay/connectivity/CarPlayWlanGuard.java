@@ -72,6 +72,9 @@ public final class CarPlayWlanGuard {
     public static final long INSTALLED_CACHE_MS = 5000L;
     public static final long INITIAL_SNAPSHOT_GRACE_MS = 1000L;
     public static final long SETTLE_DELAY_MS = 1000L;
+    public static final long RF_OFF_SETTLE_DELAY_MS = 5000L;
+    public static final long CLAMP_S_OFF_SETTLE_MS = 8000L;
+    public static final long WAKE_GRACE_MS = 15000L;
     public static final int MAX_CONSECUTIVE_FAILURES = 3;
     public static final int MAX_ATTEMPTS_WITHOUT_CHANGE = 5;
 
@@ -132,6 +135,11 @@ public final class CarPlayWlanGuard {
             lastSentMs = nowMs;
             attempts++;
         }
+
+        void rollbackSent(long prevLastSentMs) {
+            lastSentMs = prevLastSentMs;
+            if (attempts > 0) attempts--;
+        }
     }
 
     private static final Object LOCK = new Object();
@@ -150,9 +158,15 @@ public final class CarPlayWlanGuard {
     private static volatile long clockOverrideMs = Long.MIN_VALUE;
 
     private static boolean powerStandby = false;
+    private static int clampSState = -1;
+    private static int stateRevision = 0;
+    private static long clampSOffSettleSinceMs = Long.MIN_VALUE;
+    private static long wakeGraceSinceMs = Long.MIN_VALUE;
 
     private static long attachedAtMs = Long.MIN_VALUE;
     private static long settleSinceMs = Long.MIN_VALUE;
+    private static long rfOffSettleSinceMs = Long.MIN_VALUE;
+    private static long rfOffObservedAtMs = Long.MIN_VALUE;
     private static boolean startupStateSeen = false;
     private static int startupState = -1;
     private static boolean wlanEnabledSeen = false;
@@ -163,12 +177,15 @@ public final class CarPlayWlanGuard {
     private static int rfActive = -1;
     private static Profile cachedProfile = null;
     private static boolean unsafeProfileWarned = false;
+    private static boolean lastSsidWarningLatched = false;
     private static int lastLoggedSuppressedHotspotError = -1;
 
     private static final CmdGate roleGate = new CmdGate();
     private static final CmdGate rfGate = new CmdGate();
     private static final CmdGate profileGate = new CmdGate();
     private static int inFlightKind = CMD_NONE;
+    private static long inFlightId = 0L;
+    private static long nextInFlightId = 0L;
     private static long inFlightSinceMs = Long.MIN_VALUE;
 
     private static Timer retryTimer;
@@ -281,6 +298,162 @@ public final class CarPlayWlanGuard {
         return found;
     }
 
+    /** True when Wireless CarPlay is installed & enabled and DSIWLAN reports a hidden
+     *  hotspot SSID (sSIDBroadcast=false) that the guard could not auto-enable
+     *  (unsafe/redacted profile, exhausted retry cap, or WLAN disabled/failed/blocked).
+     *  Side-effect free. */
+    public static boolean isSsidHiddenWarningActive() {
+        if (!CarPlaySettingsUi.isWirelessCarPlayLoaded()) return false;
+        if (!CarPlaySettingsUi.isWirelessCarPlayEnabled()) return false;
+        if (!isWirelessInstalled(nowMs(), false)) return false;
+        synchronized (LOCK) {
+            return isSsidHiddenWarningLocked(nowMs());
+        }
+    }
+
+    /** Package-private UI reader called on the HMI EDT when building or refreshing the
+     *  Wireless CarPlay row. Records the displayed warning state under LOCK so a later
+     *  visibility recovery can never be swallowed by a stale latch. */
+    static boolean sampleSsidHiddenWarningForUi() {
+        boolean eligible = CarPlaySettingsUi.isWirelessCarPlayLoaded()
+            && CarPlaySettingsUi.isWirelessCarPlayEnabled()
+            && isWirelessInstalled(nowMs(), false);
+        synchronized (LOCK) {
+            boolean active = eligible && isSsidHiddenWarningLocked(nowMs());
+            lastSsidWarningLatched = active;
+            return active;
+        }
+    }
+
+    private static boolean hasActiveHoldLocked(long now) {
+        if (wakeGraceSinceMs != Long.MIN_VALUE
+                && (now < wakeGraceSinceMs || remainingWindowMs(wakeGraceSinceMs, now, WAKE_GRACE_MS) > 0L)) {
+            return true;
+        }
+        if (clampSOffSettleSinceMs != Long.MIN_VALUE
+                && (now < clampSOffSettleSinceMs
+                    || remainingWindowMs(clampSOffSettleSinceMs, now, CLAMP_S_OFF_SETTLE_MS) > 0L)) {
+            return true;
+        }
+        return false;
+    }
+
+    private static boolean isSsidHiddenWarningLocked(long now) {
+        if (cachedProfile == null || cachedProfile.sSIDBroadcast) return false;
+        if (powerStandby || CarPlaySettingsUi.isPowerStandby()) return false;
+        if (startupStateSeen && startupState == DSIWLAN.STARTUPSTATES_SUS_FAILED) return true;
+        if (startupStateSeen && startupState == DSIWLAN.STARTUPSTATES_SUS_BOOTING) return false;
+        if (inFlightKind == CMD_PROFILE) return false;
+        if (hasActiveHoldLocked(now)) return false;
+        if (!isSafeProfileToUpdate(cachedProfile)) return true;
+        if (profileGate.isExhausted()) return true;
+        if (wlanEnabledSeen && !wlanEnabled) return true;
+        if (rfActiveSeen && isBlockedRfState(rfActive)) return true;
+        if (roleSeen && !isApRole(role)
+                && roleGate.isExhausted() && inFlightKind != CMD_ROLE) return true;
+        if (roleSeen && isApRole(role) && rfActiveSeen
+                && rfActive == DSIWLAN.RFSTATES_RF_OFF
+                && rfGate.isExhausted() && inFlightKind != CMD_RF) return true;
+        return false;
+    }
+
+    private static boolean consumeSsidWarningChangeLocked(long now) {
+        boolean cur = isSsidHiddenWarningLocked(now);
+        if (cur == lastSsidWarningLatched) return false;
+        lastSsidWarningLatched = cur;
+        return true;
+    }
+
+    private static boolean hasHiddenProfileBlockedByHoldLocked() {
+        if (cachedProfile == null || cachedProfile.sSIDBroadcast) return false;
+        if (startupStateSeen && startupState == DSIWLAN.STARTUPSTATES_SUS_BOOTING) return false;
+        if (!isSafeProfileToUpdate(cachedProfile)) return true;
+        if (profileGate.isExhausted() && inFlightKind != CMD_PROFILE) return true;
+        if (wlanEnabledSeen && !wlanEnabled) return true;
+        if (rfActiveSeen && isBlockedRfState(rfActive)) return true;
+        if (roleSeen && !isApRole(role)
+                && roleGate.isExhausted() && inFlightKind != CMD_ROLE) return true;
+        if (roleSeen && isApRole(role) && rfActiveSeen
+                && rfActive == DSIWLAN.RFSTATES_RF_OFF
+                && rfGate.isExhausted() && inFlightKind != CMD_RF) return true;
+        return false;
+    }
+
+    private static long activePowerHoldRemainingLocked(long now) {
+        long wakeRem;
+        if (wakeGraceSinceMs != Long.MIN_VALUE && now < wakeGraceSinceMs) {
+            wakeGraceSinceMs = now;
+            wakeRem = WAKE_GRACE_MS;
+        } else {
+            wakeRem = remainingWindowMs(wakeGraceSinceMs, now, WAKE_GRACE_MS);
+            if (wakeRem == 0L) wakeGraceSinceMs = Long.MIN_VALUE;
+        }
+        long clampRem;
+        if (clampSOffSettleSinceMs != Long.MIN_VALUE && now < clampSOffSettleSinceMs) {
+            clampSOffSettleSinceMs = now;
+            clampRem = CLAMP_S_OFF_SETTLE_MS;
+        } else {
+            clampRem = remainingWindowMs(clampSOffSettleSinceMs, now, CLAMP_S_OFF_SETTLE_MS);
+            if (clampRem == 0L) clampSOffSettleSinceMs = Long.MIN_VALUE;
+        }
+        return (wakeRem > clampRem) ? wakeRem : clampRem;
+    }
+
+    private static boolean anyOtherKindNeededLocked(int excludeKind) {
+        if (excludeKind != CMD_ROLE && isKindNeededLocked(CMD_ROLE) && !roleGate.isExhausted()) return true;
+        if (excludeKind != CMD_RF && isKindNeededLocked(CMD_RF) && !rfGate.isExhausted()) return true;
+        if (excludeKind != CMD_PROFILE && isKindNeededLocked(CMD_PROFILE) && !profileGate.isExhausted()) return true;
+        return false;
+    }
+
+    /** Reconciles the single retry/watchdog timer when no DSI command is immediately
+     *  dispatched (paused, invalidated profile, finished/errored command): expires any
+     *  elapsed in-flight command and keeps the nearest deadline needed to either expire
+     *  a pending flight (for hidden-SSID warning or another recovery step) or refresh a
+     *  hidden-SSID warning suppressed by an active wake/ClampS power hold. */
+    private static void reconcileDeferredTimerLocked(long now) {
+        if (activeDsi == null || powerStandby || CarPlaySettingsUi.isPowerStandby()
+                || !CarPlaySettingsUi.isWirelessCarPlayEnabled()) {
+            cancelRetryLocked();
+            return;
+        }
+        long wantDelay = Long.MAX_VALUE;
+        if (inFlightKind != CMD_NONE) {
+            long flightRem = remainingWindowMs(inFlightSinceMs, now, CMD_THROTTLE_MS);
+            if (flightRem == 0L) {
+                inFlightKind = CMD_NONE;
+                inFlightId = 0L;
+                inFlightSinceMs = Long.MIN_VALUE;
+            } else {
+                boolean flightMatters = anyOtherKindNeededLocked(inFlightKind)
+                    || (inFlightKind == CMD_PROFILE
+                        && cachedProfile != null && !cachedProfile.sSIDBroadcast
+                        && (!startupStateSeen || startupState != DSIWLAN.STARTUPSTATES_SUS_BOOTING));
+                if (flightMatters && flightRem < wantDelay) {
+                    wantDelay = flightRem;
+                }
+            }
+        }
+        long powerHoldRem = activePowerHoldRemainingLocked(now);
+        if (powerHoldRem > 0L && hasHiddenProfileBlockedByHoldLocked()) {
+            if (powerHoldRem < wantDelay) {
+                wantDelay = powerHoldRem;
+            }
+        }
+        if (wantDelay != Long.MAX_VALUE) {
+            scheduleRetryLocked(now, wantDelay);
+        } else {
+            cancelRetryLocked();
+        }
+    }
+
+    private static void notifySsidWarningIfChanged(boolean changed) {
+        if (!changed) return;
+        try {
+            CarPlaySettingsUi.requestWirelessSsidWarningSync();
+        } catch (Throwable t) { /* never into DSI or timer thread */ }
+    }
+
     /** True when the stock MMI WLAN ON/OFF and SSID visibility switches should block
      *  turning Wi-Fi OFF or hiding the hotspot SSID. */
     public static boolean isWlanLockActive() {
@@ -332,9 +505,11 @@ public final class CarPlayWlanGuard {
             final BundleContext bc = fw.getBundleCxt();
             if (bc == null) return;
             final ServiceTracker[] holder = new ServiceTracker[1];
+            boolean initClampOff = CarPlayBtProfileGuard.isClampSOff();
             synchronized (LOCK) {
                 if (tracker != null || savedFw != fw) return;
                 powerStandby = CarPlaySettingsUi.isPowerStandby();
+                if (clampSState == -1 && initClampOff) clampSState = 0;
                 newTracker = new ServiceTracker(bc, DSIWLAN.class.getName(), new ServiceTrackerCustomizer() {
                     public Object addingService(ServiceReference ref) {
                         Object svc = bc.getService(ref);
@@ -373,6 +548,7 @@ public final class CarPlayWlanGuard {
                 DSIWLAN oldDsi = null;
                 DSIWLANListener oldListener = null;
                 ServiceRegistration oldReg = null;
+                boolean warnChanged = false;
                 synchronized (LOCK) {
                     if (tracker == newTracker) {
                         tracker = null;
@@ -381,10 +557,12 @@ public final class CarPlayWlanGuard {
                         oldReg = activeListenerReg;
                         resetDsiStateLocked();
                         cancelRetryTimerLocked();
+                        warnChanged = consumeSsidWarningChangeLocked(nowMs());
                     }
                 }
                 clearDsiNotification(oldDsi, oldListener);
                 unregisterListener(oldReg);
+                notifySsidWarningIfChanged(warnChanged);
                 try { newTracker.close(); } catch (Throwable ignored) { /* ignore */ }
             }
             Log.w(TAG, "start failed: " + t);
@@ -396,6 +574,7 @@ public final class CarPlayWlanGuard {
         DSIWLAN oldDsi;
         DSIWLANListener oldListener;
         ServiceRegistration oldReg;
+        boolean warnChanged;
         synchronized (LOCK) {
             savedFw = null;
             oldTracker = tracker;
@@ -403,11 +582,17 @@ public final class CarPlayWlanGuard {
             oldDsi = activeDsi;
             oldListener = activeListener;
             oldReg = activeListenerReg;
+            clampSState = -1;
+            clampSOffSettleSinceMs = Long.MIN_VALUE;
+            wakeGraceSinceMs = Long.MIN_VALUE;
+            stateRevision++;
             resetDsiStateLocked();
             cancelRetryTimerLocked();
+            warnChanged = consumeSsidWarningChangeLocked(nowMs());
         }
         clearDsiNotification(oldDsi, oldListener);
         unregisterListener(oldReg);
+        notifySsidWarningIfChanged(warnChanged);
         if (oldTracker != null) {
             try { oldTracker.close(); } catch (Throwable t) { /* ignore */ }
         }
@@ -416,18 +601,26 @@ public final class CarPlayWlanGuard {
     /** Called by CarPlaySettingsUi when Wireless CarPlay toggle changes. */
     public static void onSettingsChanged() {
         boolean enabled;
-        long now = nowMs();
+        long now;
         synchronized (LOCK) {
+            now = nowMs();
             enabled = CarPlaySettingsUi.isWirelessCarPlayEnabled();
             installedCheckedAtMs = Long.MIN_VALUE;
             resetGatesLocked();
             settleSinceMs = Long.MIN_VALUE;
+            /* Preserve active power/RF hold windows across preference toggles so
+             * OFF->ON during wake or ignition-off cannot race ConMan (#224). */
+            stateRevision++;
             unsafeProfileWarned = false;
             lastLoggedSuppressedHotspotError = -1;
             if (!enabled) {
                 cancelRetryLocked();
-                return;
             }
+            consumeSsidWarningChangeLocked(now);
+        }
+        if (!enabled) {
+            notifySsidWarningIfChanged(true);
+            return;
         }
         if (isWirelessInstalled(now, true)) {
             IFrameworkAccess f = null;
@@ -439,21 +632,62 @@ public final class CarPlayWlanGuard {
             }
             evaluateAndDispatch();
         }
+        notifySsidWarningIfChanged(true);
     }
 
     /** Called by CarPlaySettingsUi when DSIPowerManagement enters or leaves standby. */
     public static void onPowerStandbyChanged() {
+        boolean warnChanged;
+        boolean shouldEval = true;
         synchronized (LOCK) {
+            long now = nowMs();
             boolean standby = CarPlaySettingsUi.isPowerStandby();
+            boolean wasStandby = powerStandby;
             powerStandby = standby;
+            stateRevision++;
             if (standby) {
+                clampSOffSettleSinceMs = Long.MIN_VALUE;
+                wakeGraceSinceMs = Long.MIN_VALUE;
                 cancelRetryLocked();
-                return;
+                shouldEval = false;
+            } else {
+                resetGatesLocked();
+                settleSinceMs = Long.MIN_VALUE;
+                if (wasStandby) {
+                    /* Let ConMan bring the WLAN AP up on its own after wake before intervening. */
+                    wakeGraceSinceMs = now;
+                }
             }
-            resetGatesLocked();
-            settleSinceMs = Long.MIN_VALUE;
+            warnChanged = consumeSsidWarningChangeLocked(now);
         }
-        evaluateAndDispatch();
+        notifySsidWarningIfChanged(warnChanged);
+        if (shouldEval) evaluateAndDispatch();
+    }
+
+    /** Called by CarPlayBtProfileGuard when DSIPowerManagement ClampS changes. */
+    public static void onClampSChanged(int prevClampS, int nextClampS) {
+        boolean warnChanged = false;
+        boolean shouldEval = false;
+        synchronized (LOCK) {
+            long now = nowMs();
+            clampSState = nextClampS;
+            stateRevision++;
+            if (prevClampS == 1 && nextClampS == 0) {
+                /* Hold off WLAN enforcement briefly after ignition-off so ConMan
+                 * tear-down and DSIPowerManagement standby finish without races. */
+                clampSOffSettleSinceMs = now;
+                shouldEval = true;
+            } else if (prevClampS == 0 && nextClampS == 1) {
+                clampSOffSettleSinceMs = Long.MIN_VALUE;
+                wakeGraceSinceMs = now;
+                shouldEval = true;
+            }
+            if (shouldEval) {
+                warnChanged = consumeSsidWarningChangeLocked(now);
+            }
+        }
+        notifySsidWarningIfChanged(warnChanged);
+        if (shouldEval) evaluateAndDispatch();
     }
 
     /** Trigger a single evaluation pass (e.g. from the retry timer or host tests). */
@@ -489,6 +723,7 @@ public final class CarPlayWlanGuard {
             oldListener = activeListener;
             oldReg = activeListenerReg;
             resetDsiStateLocked();
+            lastSsidWarningLatched = false;
             cancelRetryTimerLocked();
             installedOverride = installedState;
             installedPath = instPath;
@@ -497,6 +732,10 @@ public final class CarPlayWlanGuard {
             installedCheckedAtMs = Long.MIN_VALUE;
             clockOverrideMs = initialClockMs;
             powerStandby = false;
+            clampSState = -1;
+            stateRevision = 0;
+            clampSOffSettleSinceMs = Long.MIN_VALUE;
+            wakeGraceSinceMs = Long.MIN_VALUE;
             disableTimerForTest = disableTimer;
         }
         clearDsiNotification(oldDsi, oldListener);
@@ -518,6 +757,7 @@ public final class CarPlayWlanGuard {
         ServiceRegistration oldReg;
         DSIWLANListener newListener = new GuardListener(dsi);
         long now = nowMs();
+        boolean swapWarnChanged;
         synchronized (LOCK) {
             if (ownerTracker != null && tracker != ownerTracker) return null;
             if (activeDsi == dsi) return activeListener;
@@ -528,9 +768,11 @@ public final class CarPlayWlanGuard {
             activeDsi = dsi;
             activeListener = newListener;
             attachedAtMs = now;
+            swapWarnChanged = consumeSsidWarningChangeLocked(now);
         }
         clearDsiNotification(oldDsi, oldListener);
         unregisterListener(oldReg);
+        notifySsidWarningIfChanged(swapWarnChanged);
 
         ServiceRegistration newReg = null;
         if (bc != null) {
@@ -557,13 +799,16 @@ public final class CarPlayWlanGuard {
             dsi.setNotification(WATCHED_ATTRS, newListener);
         } catch (Throwable t) {
             ServiceRegistration regToDrop = null;
+            boolean warnChanged = false;
             synchronized (LOCK) {
                 if (activeDsi == dsi && activeListener == newListener) {
                     regToDrop = activeListenerReg;
                     resetDsiStateLocked();
+                    warnChanged = consumeSsidWarningChangeLocked(nowMs());
                 }
             }
             unregisterListener(regToDrop);
+            notifySsidWarningIfChanged(warnChanged);
             Log.w(TAG, "DSIWLAN setNotification failed: " + t);
             return null;
         }
@@ -584,6 +829,7 @@ public final class CarPlayWlanGuard {
         DSIWLAN oldDsi = null;
         DSIWLANListener oldListener = null;
         ServiceRegistration oldReg = null;
+        boolean warnChanged = false;
         synchronized (LOCK) {
             if (ownerTracker != null && tracker != ownerTracker) return;
             if (activeDsi == dsi) {
@@ -591,10 +837,12 @@ public final class CarPlayWlanGuard {
                 oldListener = activeListener;
                 oldReg = activeListenerReg;
                 resetDsiStateLocked();
+                warnChanged = consumeSsidWarningChangeLocked(nowMs());
             }
         }
         clearDsiNotification(oldDsi, oldListener);
         unregisterListener(oldReg);
+        notifySsidWarningIfChanged(warnChanged);
     }
 
     private static void clearDsiNotification(DSIWLAN dsi, DSIWLANListener listener) {
@@ -617,6 +865,8 @@ public final class CarPlayWlanGuard {
         activeListenerReg = null;
         attachedAtMs = Long.MIN_VALUE;
         settleSinceMs = Long.MIN_VALUE;
+        rfOffSettleSinceMs = Long.MIN_VALUE;
+        rfOffObservedAtMs = Long.MIN_VALUE;
         startupStateSeen = false;
         startupState = -1;
         wlanEnabledSeen = false;
@@ -628,6 +878,7 @@ public final class CarPlayWlanGuard {
         cachedProfile = null;
         unsafeProfileWarned = false;
         lastLoggedSuppressedHotspotError = -1;
+        stateRevision++;
         resetGatesLocked();
         cancelRetryLocked();
     }
@@ -637,6 +888,7 @@ public final class CarPlayWlanGuard {
         rfGate.reset();
         profileGate.reset();
         inFlightKind = CMD_NONE;
+        inFlightId = 0L;
         inFlightSinceMs = Long.MIN_VALUE;
     }
 
@@ -656,6 +908,24 @@ public final class CarPlayWlanGuard {
         }
     }
 
+    private static TimerTask newRetryTask(final DSIWLAN dsi) {
+        return new TimerTask() {
+            public void run() {
+                try {
+                    synchronized (LOCK) {
+                        if (pendingRetryTask != this) return;
+                        pendingRetryTask = null;
+                        pendingRetryAtMs = Long.MIN_VALUE;
+                        if (activeDsi != dsi) return;
+                    }
+                    evaluateAndDispatch();
+                } catch (Throwable t) {
+                    Log.w(TAG, "retry timer failed: " + t);
+                }
+            }
+        };
+    }
+
     private static void scheduleRetryLocked(long now, long delayMs) {
         if (delayMs <= 0L || activeDsi == null) return;
         long targetAt = now + delayMs;
@@ -664,27 +934,15 @@ public final class CarPlayWlanGuard {
             return;
         }
         cancelRetryLocked();
-        pendingRetryAtMs = targetAt;
-        if (disableTimerForTest) return;
+        if (disableTimerForTest) {
+            pendingRetryAtMs = targetAt;
+            return;
+        }
         final DSIWLAN dsi = activeDsi;
         try {
             if (retryTimer == null) retryTimer = new Timer(true);
-            final TimerTask task = new TimerTask() {
-                public void run() {
-                    try {
-                        synchronized (LOCK) {
-                            if (pendingRetryTask == this) {
-                                pendingRetryTask = null;
-                                pendingRetryAtMs = Long.MIN_VALUE;
-                            }
-                            if (activeDsi != dsi) return;
-                        }
-                        evaluateAndDispatch();
-                    } catch (Throwable t) {
-                        Log.w(TAG, "retry timer failed: " + t);
-                    }
-                }
-            };
+            TimerTask task = newRetryTask(dsi);
+            pendingRetryAtMs = targetAt;
             pendingRetryTask = task;
             retryTimer.schedule(task, delayMs);
         } catch (Throwable t) {
@@ -692,6 +950,19 @@ public final class CarPlayWlanGuard {
             pendingRetryAtMs = Long.MIN_VALUE;
             try { if (retryTimer != null) retryTimer.cancel(); } catch (Throwable ignored) { /* ignore */ }
             retryTimer = null;
+            try {
+                retryTimer = new Timer(true);
+                TimerTask retryTask = newRetryTask(dsi);
+                pendingRetryAtMs = targetAt;
+                pendingRetryTask = retryTask;
+                retryTimer.schedule(retryTask, delayMs);
+            } catch (Throwable t2) {
+                pendingRetryTask = null;
+                pendingRetryAtMs = Long.MIN_VALUE;
+                try { if (retryTimer != null) retryTimer.cancel(); } catch (Throwable ignored) { /* ignore */ }
+                retryTimer = null;
+                Log.w(TAG, "scheduleRetry failed: " + t2);
+            }
         }
     }
 
@@ -734,13 +1005,12 @@ public final class CarPlayWlanGuard {
     }
 
     private static void evaluateAndDispatch() {
-        long now = nowMs();
         if (!CarPlaySettingsUi.isWirelessCarPlayLoaded()
                 || !CarPlaySettingsUi.isWirelessCarPlayEnabled()) {
             synchronized (LOCK) { cancelRetryLocked(); }
             return;
         }
-        if (!isWirelessInstalled(now, false)) {
+        if (!isWirelessInstalled(nowMs(), false)) {
             synchronized (LOCK) { cancelRetryLocked(); }
             return;
         }
@@ -748,6 +1018,9 @@ public final class CarPlayWlanGuard {
         DSIWLAN targetDsi = null;
         DSIWLANListener targetListener = null;
         int cmd = CMD_NONE;
+        long myFlightId = 0L;
+        int snapRev = 0;
+        long prevGateLastSentMs = Long.MIN_VALUE;
         Profile profileToSend = null;
         boolean logUnsafeProfile = false;
         String logExhaustedName = null;
@@ -755,45 +1028,125 @@ public final class CarPlayWlanGuard {
         int logExhaustedAttempts = 0;
         boolean logForceRole = false;
         int logPrevRole = -1;
+        boolean logClampSOff = false;
+        long logRfOffAgeMs = -1L;
+        boolean warnChanged = false;
 
         synchronized (LOCK) {
+            /* Read the decision clock under LOCK after blocking I/O so an older
+             * evaluation can never observe a timestamp earlier than a newer hold. */
+            long now = nowMs();
             if (pendingRetryAtMs != Long.MIN_VALUE && now >= pendingRetryAtMs) {
                 cancelRetryLocked();
             }
-            if (activeDsi == null || powerStandby || isPausedLocked()) {
+            if (activeDsi == null || powerStandby || CarPlaySettingsUi.isPowerStandby()
+                    || !CarPlaySettingsUi.isWirelessCarPlayEnabled()) {
                 cancelRetryLocked();
-                return;
-            }
-            if (!wlanEnabledSeen || !startupStateSeen) {
+                warnChanged = consumeSsidWarningChangeLocked(now);
+            } else if (isPausedLocked()) {
+                reconcileDeferredTimerLocked(now);
+                warnChanged = consumeSsidWarningChangeLocked(now);
+            } else if (!wlanEnabledSeen || !startupStateSeen) {
                 long graceRem = remainingWindowMs(attachedAtMs, now, INITIAL_SNAPSHOT_GRACE_MS);
                 if (graceRem > 0L) {
                     if (roleSeen || rfActiveSeen || cachedProfile != null) {
                         scheduleRetryLocked(now, graceRem);
                     }
-                    return;
+                    warnChanged = consumeSsidWarningChangeLocked(now);
+                } else {
+                    if (attachedAtMs != Long.MIN_VALUE && now >= attachedAtMs) {
+                        attachedAtMs = Long.MIN_VALUE;
+                    }
+                    if (inFlightKind != CMD_NONE) {
+                        long flightRem = remainingWindowMs(inFlightSinceMs, now, CMD_THROTTLE_MS);
+                        if (flightRem > 0L) {
+                            scheduleRetryLocked(now, flightRem);
+                            warnChanged = consumeSsidWarningChangeLocked(now);
+                        } else {
+                            inFlightKind = CMD_NONE;
+                            inFlightId = 0L;
+                            inFlightSinceMs = Long.MIN_VALUE;
+                        }
+                    }
                 }
-                attachedAtMs = Long.MIN_VALUE;
-            }
-            if (inFlightKind != CMD_NONE) {
+            } else if (inFlightKind != CMD_NONE) {
                 long flightRem = remainingWindowMs(inFlightSinceMs, now, CMD_THROTTLE_MS);
                 if (flightRem > 0L) {
                     scheduleRetryLocked(now, flightRem);
-                    return;
+                    warnChanged = consumeSsidWarningChangeLocked(now);
+                } else {
+                    inFlightKind = CMD_NONE;
+                    inFlightId = 0L;
+                    inFlightSinceMs = Long.MIN_VALUE;
                 }
-                inFlightKind = CMD_NONE;
-                inFlightSinceMs = Long.MIN_VALUE;
             }
-            long settleRem = remainingWindowMs(settleSinceMs, now, SETTLE_DELAY_MS);
-            if (settleRem > 0L) {
-                if (isKindNeededLocked(CMD_ROLE) || isKindNeededLocked(CMD_RF) || isKindNeededLocked(CMD_PROFILE)) {
-                    scheduleRetryLocked(now, settleRem);
+            if (activeDsi == null || powerStandby || CarPlaySettingsUi.isPowerStandby()
+                    || isPausedLocked() || !CarPlaySettingsUi.isWirelessCarPlayEnabled()
+                    || ((!wlanEnabledSeen || !startupStateSeen)
+                        && remainingWindowMs(attachedAtMs, now, INITIAL_SNAPSHOT_GRACE_MS) > 0L)
+                    || inFlightKind != CMD_NONE) {
+                /* Wait for precondition/in-flight command; notify UI if warning state changed. */
+            } else {
+            /* Rebase active holds if clock ever steps backward so a rollback
+             * cannot bypass wake/ignition/RF-off holds (independent of CmdGate). */
+            long wakeRem;
+            if (wakeGraceSinceMs != Long.MIN_VALUE && now < wakeGraceSinceMs) {
+                wakeGraceSinceMs = now;
+                wakeRem = WAKE_GRACE_MS;
+            } else {
+                wakeRem = remainingWindowMs(wakeGraceSinceMs, now, WAKE_GRACE_MS);
+                if (wakeRem == 0L) wakeGraceSinceMs = Long.MIN_VALUE;
+            }
+            long clampRem;
+            if (clampSOffSettleSinceMs != Long.MIN_VALUE && now < clampSOffSettleSinceMs) {
+                clampSOffSettleSinceMs = now;
+                clampRem = CLAMP_S_OFF_SETTLE_MS;
+            } else {
+                clampRem = remainingWindowMs(clampSOffSettleSinceMs, now, CLAMP_S_OFF_SETTLE_MS);
+                if (clampRem == 0L) clampSOffSettleSinceMs = Long.MIN_VALUE;
+            }
+            long settleRem;
+            if (settleSinceMs != Long.MIN_VALUE && now < settleSinceMs) {
+                settleSinceMs = now;
+                settleRem = SETTLE_DELAY_MS;
+            } else {
+                settleRem = remainingWindowMs(settleSinceMs, now, SETTLE_DELAY_MS);
+                if (settleRem == 0L) settleSinceMs = Long.MIN_VALUE;
+            }
+            long rfOffRem;
+            if (rfOffSettleSinceMs != Long.MIN_VALUE && now < rfOffSettleSinceMs) {
+                rfOffSettleSinceMs = now;
+                rfOffRem = RF_OFF_SETTLE_DELAY_MS;
+            } else {
+                rfOffRem = remainingWindowMs(rfOffSettleSinceMs, now, RF_OFF_SETTLE_DELAY_MS);
+                if (rfOffRem == 0L) rfOffSettleSinceMs = Long.MIN_VALUE;
+            }
+            long powerHoldRem = (wakeRem > clampRem) ? wakeRem : clampRem;
+            long holdRem = powerHoldRem;
+            if (settleRem > holdRem) holdRem = settleRem;
+            boolean needRole = isKindNeededLocked(CMD_ROLE);
+            boolean needRf = isKindNeededLocked(CMD_RF);
+            boolean needProfile = isKindNeededLocked(CMD_PROFILE);
+            if (!needRole && needRf && rfOffRem > holdRem) {
+                holdRem = rfOffRem;
+            }
+            if (holdRem > 0L) {
+                long nextDelay = Long.MAX_VALUE;
+                if (needRole || needRf || needProfile) {
+                    nextDelay = holdRem;
+                }
+                if (powerHoldRem > 0L && hasHiddenProfileBlockedByHoldLocked()
+                        && powerHoldRem < nextDelay) {
+                    /* Wake at the earlier power-hold expiry so the hidden-SSID warning
+                     * refreshes on time without shortening any longer RF/settle hold. */
+                    nextDelay = powerHoldRem;
+                }
+                if (nextDelay != Long.MAX_VALUE) {
+                    scheduleRetryLocked(now, nextDelay);
                 } else {
                     cancelRetryLocked();
                 }
-                return;
-            }
-            settleSinceMs = Long.MIN_VALUE;
-
+            } else {
             boolean keptRetry = false;
             if (roleSeen && !isApRole(role)) {
                 if (roleGate.isExhausted()) {
@@ -809,12 +1162,17 @@ public final class CarPlayWlanGuard {
                         scheduleRetryLocked(now, rem);
                         keptRetry = true;
                     } else {
+                        prevGateLastSentMs = roleGate.lastSentMs;
                         roleGate.recordSent(now);
+                        myFlightId = ++nextInFlightId;
                         inFlightKind = CMD_ROLE;
+                        inFlightId = myFlightId;
                         inFlightSinceMs = now;
                         targetDsi = activeDsi;
                         targetListener = activeListener;
                         cmd = CMD_ROLE;
+                        snapRev = stateRevision;
+                        logClampSOff = (clampSState == 0);
                         logForceRole = true;
                         logPrevRole = role;
                         scheduleRetryLocked(now, CMD_THROTTLE_MS);
@@ -836,12 +1194,20 @@ public final class CarPlayWlanGuard {
                         scheduleRetryLocked(now, rem);
                         keptRetry = true;
                     } else {
+                        prevGateLastSentMs = rfGate.lastSentMs;
                         rfGate.recordSent(now);
+                        myFlightId = ++nextInFlightId;
                         inFlightKind = CMD_RF;
+                        inFlightId = myFlightId;
                         inFlightSinceMs = now;
                         targetDsi = activeDsi;
                         targetListener = activeListener;
                         cmd = CMD_RF;
+                        snapRev = stateRevision;
+                        logClampSOff = (clampSState == 0);
+                        if (rfOffObservedAtMs != Long.MIN_VALUE && now >= rfOffObservedAtMs) {
+                            logRfOffAgeMs = now - rfOffObservedAtMs;
+                        }
                         scheduleRetryLocked(now, CMD_THROTTLE_MS);
                         keptRetry = true;
                     }
@@ -868,12 +1234,17 @@ public final class CarPlayWlanGuard {
                         keptRetry = true;
                     } else {
                         profileToSend = cloneProfile(cachedProfile, true);
+                        prevGateLastSentMs = profileGate.lastSentMs;
                         profileGate.recordSent(now);
+                        myFlightId = ++nextInFlightId;
                         inFlightKind = CMD_PROFILE;
+                        inFlightId = myFlightId;
                         inFlightSinceMs = now;
                         targetDsi = activeDsi;
                         targetListener = activeListener;
                         cmd = CMD_PROFILE;
+                        snapRev = stateRevision;
+                        logClampSOff = (clampSState == 0);
                         scheduleRetryLocked(now, CMD_THROTTLE_MS);
                         keptRetry = true;
                     }
@@ -882,7 +1253,12 @@ public final class CarPlayWlanGuard {
             if (!keptRetry) {
                 cancelRetryLocked();
             }
+            }
+            warnChanged = consumeSsidWarningChangeLocked(now);
+            }
         }
+
+        notifySsidWarningIfChanged(warnChanged);
 
         if (logUnsafeProfile) {
             Log.w(TAG, "skipping setProfile(sSIDBroadcast=true): profile SSID, cryptoModel, or active key invalid");
@@ -893,45 +1269,87 @@ public final class CarPlayWlanGuard {
         }
         if (targetDsi == null || cmd == CMD_NONE) return;
 
+        /* Revalidate immediately before external DSI IPC (zero blocking Log/BT locks
+         * between this check and targetDsi.set*). Only roll back our exact reservation
+         * identity so a stale evaluator cannot clobber a newer replacement command. */
+        boolean stillValid;
+        boolean rollbackWarnChanged = false;
+        boolean rollbackReeval = false;
+        synchronized (LOCK) {
+            long revalNow = nowMs();
+            boolean standbyNow = powerStandby || CarPlaySettingsUi.isPowerStandby();
+            stillValid = (activeDsi == targetDsi && activeListener == targetListener
+                && inFlightKind == cmd && inFlightId == myFlightId
+                && stateRevision == snapRev
+                && !standbyNow && !isPausedLocked()
+                && CarPlaySettingsUi.isWirelessCarPlayEnabled());
+            if (!stillValid && activeDsi == targetDsi && activeListener == targetListener
+                    && inFlightKind == cmd && inFlightId == myFlightId) {
+                CmdGate g = gateForLocked(cmd);
+                if (g != null) g.rollbackSent(prevGateLastSentMs);
+                inFlightKind = CMD_NONE;
+                inFlightId = 0L;
+                inFlightSinceMs = Long.MIN_VALUE;
+                if (standbyNow || isPausedLocked() || !CarPlaySettingsUi.isWirelessCarPlayEnabled()) {
+                    reconcileDeferredTimerLocked(revalNow);
+                } else if (anyOtherKindNeededLocked(CMD_NONE)) {
+                    rollbackReeval = true;
+                }
+                rollbackWarnChanged = consumeSsidWarningChangeLocked(revalNow);
+            }
+        }
+        notifySsidWarningIfChanged(rollbackWarnChanged);
+        if (!stillValid) {
+            if (rollbackReeval) evaluateAndDispatch();
+            return;
+        }
+
         try {
             if (cmd == CMD_ROLE) {
-                if (logForceRole) {
-                    Log.i(TAG, "enforcing WLAN role=AP (was " + logPrevRole + ")");
-                }
                 targetDsi.setRole(DSIWLAN.ROLES_ROLE_AP);
+                if (logForceRole) {
+                    Log.i(TAG, "enforcing WLAN role=AP (was " + logPrevRole + " clampSOff=" + logClampSOff + ")");
+                }
             } else if (cmd == CMD_RF) {
-                Log.i(TAG, "enforcing WLAN RF=ON");
                 targetDsi.setRFActive(true);
+                Log.i(TAG, "enforcing WLAN RF=ON (clampSOff=" + logClampSOff + " rfOffAgeMs=" + logRfOffAgeMs + ")");
             } else if (cmd == CMD_PROFILE && profileToSend != null) {
-                Log.i(TAG, "enforcing WLAN sSIDBroadcast=true");
                 targetDsi.setProfile(profileToSend);
+                Log.i(TAG, "enforcing WLAN sSIDBroadcast=true (clampSOff=" + logClampSOff + ")");
             }
         } catch (Throwable t) {
             Log.w(TAG, kindName(cmd) + " threw: " + t);
             String exhaustName = null;
             int exhaustFails = 0;
             int exhaustAttempts = 0;
+            boolean catchWarnChanged = false;
             synchronized (LOCK) {
                 if (activeDsi == targetDsi && activeListener == targetListener
-                        && inFlightKind == cmd) {
+                        && inFlightKind == cmd && inFlightId == myFlightId) {
+                    long catchNow = nowMs();
                     CmdGate g = gateForLocked(cmd);
                     if (g != null) g.onFailureResponse();
                     inFlightKind = CMD_NONE;
+                    inFlightId = 0L;
                     inFlightSinceMs = Long.MIN_VALUE;
-                    if (g != null && !g.isExhausted() && !powerStandby
-                            && !isPausedLocked() && isKindNeededLocked(cmd)) {
-                        scheduleRetryLocked(nowMs(), CMD_THROTTLE_MS);
+                    boolean awake = !powerStandby && !CarPlaySettingsUi.isPowerStandby() && !isPausedLocked();
+                    if (g != null && !g.isExhausted() && awake && isKindNeededLocked(cmd)) {
+                        scheduleRetryLocked(catchNow, CMD_THROTTLE_MS);
+                    } else if (awake && anyOtherKindNeededLocked(cmd)) {
+                        scheduleRetryLocked(catchNow, SETTLE_DELAY_MS);
                     } else {
-                        cancelRetryLocked();
-                        if (g != null && g.isExhausted() && !g.exhaustedLogged) {
-                            g.exhaustedLogged = true;
-                            exhaustName = kindName(cmd);
-                            exhaustFails = g.failures;
-                            exhaustAttempts = g.attempts;
-                        }
+                        reconcileDeferredTimerLocked(catchNow);
                     }
+                    if (g != null && g.isExhausted() && !g.exhaustedLogged) {
+                        g.exhaustedLogged = true;
+                        exhaustName = kindName(cmd);
+                        exhaustFails = g.failures;
+                        exhaustAttempts = g.attempts;
+                    }
+                    catchWarnChanged = consumeSsidWarningChangeLocked(catchNow);
                 }
             }
+            notifySsidWarningIfChanged(catchWarnChanged);
             if (exhaustName != null) {
                 Log.w(TAG, "giving up on " + exhaustName + " after failures="
                     + exhaustFails + " attempts=" + exhaustAttempts);
@@ -941,18 +1359,21 @@ public final class CarPlayWlanGuard {
 
     private static void handleCommandResponse(DSIWLAN dsi, DSIWLANListener listener,
                                               int kind, int resultCode, boolean isAsyncEx) {
-        long now = nowMs();
         boolean ok = (!isAsyncEx && resultCode == DSIWLAN.RESULT_RESULT_OK);
         boolean matched = false;
         String exhaustName = null;
         int exhaustFails = 0;
         int exhaustAttempts = 0;
+        boolean warnChanged = false;
+        boolean reevalOther = false;
         synchronized (LOCK) {
             if (activeDsi != dsi || activeListener != listener) return;
             /* Ignore responses broadcast for stock AbstractWlanApplication commands. */
             if (inFlightKind != kind) return;
+            long now = nowMs();
             matched = true;
             inFlightKind = CMD_NONE;
+            inFlightId = 0L;
             inFlightSinceMs = Long.MIN_VALUE;
             CmdGate g = gateForLocked(kind);
             if (g != null) {
@@ -961,28 +1382,38 @@ public final class CarPlayWlanGuard {
                 } else {
                     g.onFailureResponse();
                 }
-                if (!g.isExhausted() && !powerStandby && !isPausedLocked()
-                        && isKindNeededLocked(kind)) {
+                boolean awake = !powerStandby && !CarPlaySettingsUi.isPowerStandby() && !isPausedLocked();
+                if (!g.isExhausted() && awake && isKindNeededLocked(kind)) {
                     long retryDelay = g.remainingThrottleMs(now);
                     if (retryDelay <= 0L) retryDelay = CMD_THROTTLE_MS;
                     scheduleRetryLocked(now, retryDelay);
+                } else if (awake && anyOtherKindNeededLocked(kind)) {
+                    /* Another recovery step (e.g. RF_OFF arriving while setProfile was in flight)
+                     * became eligible before this response returned; re-evaluate instead of
+                     * cancelling the sole timer and stranding recovery. */
+                    reevalOther = true;
                 } else {
-                    cancelRetryLocked();
-                    if (g.isExhausted() && !g.exhaustedLogged) {
-                        g.exhaustedLogged = true;
-                        exhaustName = kindName(kind);
-                        exhaustFails = g.failures;
-                        exhaustAttempts = g.attempts;
-                    }
+                    reconcileDeferredTimerLocked(now);
+                }
+                if (g.isExhausted() && !g.exhaustedLogged) {
+                    g.exhaustedLogged = true;
+                    exhaustName = kindName(kind);
+                    exhaustFails = g.failures;
+                    exhaustAttempts = g.attempts;
                 }
             }
+            warnChanged = consumeSsidWarningChangeLocked(now);
         }
+        notifySsidWarningIfChanged(warnChanged);
         if (matched && !ok) {
             Log.w(TAG, kindName(kind) + (isAsyncEx ? " asyncException code=" : " response code=") + resultCode);
         }
         if (exhaustName != null) {
             Log.w(TAG, "giving up on " + exhaustName + " after failures="
                 + exhaustFails + " attempts=" + exhaustAttempts);
+        }
+        if (reevalOther) {
+            evaluateAndDispatch();
         }
     }
 
@@ -996,6 +1427,8 @@ public final class CarPlayWlanGuard {
         public void updateStartupState(int state, int validFlag) {
             try {
                 if (validFlag != VALID_FLAG) return;
+                boolean warnChanged;
+                boolean shouldEval = true;
                 synchronized (LOCK) {
                     if (activeDsi != dsi || activeListener != this) return;
                     boolean becameReady = startupStateSeen
@@ -1003,57 +1436,71 @@ public final class CarPlayWlanGuard {
                         && state == DSIWLAN.STARTUPSTATES_SUS_READY;
                     startupStateSeen = true;
                     startupState = state;
+                    stateRevision++;
                     if (becameReady) {
                         resetGatesLocked();
                     }
                     if (state != DSIWLAN.STARTUPSTATES_SUS_READY) {
-                        cancelRetryLocked();
-                        return;
+                        reconcileDeferredTimerLocked(nowMs());
+                        shouldEval = false;
                     }
+                    warnChanged = consumeSsidWarningChangeLocked(nowMs());
                 }
-                evaluateAndDispatch();
+                notifySsidWarningIfChanged(warnChanged);
+                if (shouldEval) evaluateAndDispatch();
             } catch (Throwable t) { /* never into DSI thread */ }
         }
 
         public void updateWlanEnabled(boolean enabled, int validFlag) {
             try {
                 if (validFlag != VALID_FLAG) return;
+                boolean warnChanged;
+                boolean shouldEval = true;
                 synchronized (LOCK) {
                     if (activeDsi != dsi || activeListener != this) return;
+                    long now = nowMs();
                     boolean becameEnabled = wlanEnabledSeen && !wlanEnabled && enabled;
                     wlanEnabledSeen = true;
                     wlanEnabled = enabled;
+                    stateRevision++;
                     if (becameEnabled) {
                         resetGatesLocked();
                     }
                     if (!enabled) {
-                        cancelRetryLocked();
-                        return;
+                        reconcileDeferredTimerLocked(now);
+                        shouldEval = false;
                     }
+                    warnChanged = consumeSsidWarningChangeLocked(now);
                 }
-                evaluateAndDispatch();
+                notifySsidWarningIfChanged(warnChanged);
+                if (shouldEval) evaluateAndDispatch();
             } catch (Throwable t) { /* never into DSI thread */ }
         }
 
         public void updateRole(int newRole, int validFlag) {
             try {
                 if (validFlag != VALID_FLAG) return;
-                long now = nowMs();
+                boolean warnChanged;
                 synchronized (LOCK) {
                     if (activeDsi != dsi || activeListener != this) return;
+                    long now = nowMs();
                     boolean changed = (!roleSeen || role != newRole);
                     roleSeen = true;
                     role = newRole;
+                    stateRevision++;
                     if (isApRole(newRole)) {
                         roleGate.onSatisfied();
                         if (inFlightKind == CMD_ROLE) {
                             inFlightKind = CMD_NONE;
+                            inFlightId = 0L;
                             inFlightSinceMs = Long.MIN_VALUE;
                         }
                     } else if (changed) {
                         settleSinceMs = now;
                     }
+                    warnChanged = consumeSsidWarningChangeLocked(now);
                 }
+                notifySsidWarningIfChanged(warnChanged);
                 evaluateAndDispatch();
             } catch (Throwable t) { /* never into DSI thread */ }
         }
@@ -1061,62 +1508,84 @@ public final class CarPlayWlanGuard {
         public void updateRFActive(int state, int validFlag) {
             try {
                 if (validFlag != VALID_FLAG) return;
-                long now = nowMs();
+                boolean warnChanged;
+                boolean shouldEval = true;
                 synchronized (LOCK) {
                     if (activeDsi != dsi || activeListener != this) return;
+                    long now = nowMs();
                     boolean changed = (!rfActiveSeen || rfActive != state);
                     boolean wasBlocked = rfActiveSeen && isBlockedRfState(rfActive);
                     boolean nowBlocked = isBlockedRfState(state);
                     rfActiveSeen = true;
                     rfActive = state;
+                    stateRevision++;
                     if (wasBlocked && !nowBlocked) {
                         resetGatesLocked();
                     }
                     if (nowBlocked) {
-                        cancelRetryLocked();
-                        return;
-                    }
-                    if (state == DSIWLAN.RFSTATES_RF_ON) {
+                        rfOffSettleSinceMs = Long.MIN_VALUE;
+                        rfOffObservedAtMs = Long.MIN_VALUE;
+                        reconcileDeferredTimerLocked(now);
+                        shouldEval = false;
+                    } else if (state == DSIWLAN.RFSTATES_RF_ON) {
+                        rfOffSettleSinceMs = Long.MIN_VALUE;
+                        rfOffObservedAtMs = Long.MIN_VALUE;
                         rfGate.onSatisfied();
                         if (inFlightKind == CMD_RF) {
                             inFlightKind = CMD_NONE;
+                            inFlightId = 0L;
                             inFlightSinceMs = Long.MIN_VALUE;
                         }
                     } else if (changed && state == DSIWLAN.RFSTATES_RF_OFF) {
                         settleSinceMs = now;
+                        rfOffSettleSinceMs = now;
+                        rfOffObservedAtMs = now;
                     }
+                    warnChanged = consumeSsidWarningChangeLocked(now);
                 }
-                evaluateAndDispatch();
+                notifySsidWarningIfChanged(warnChanged);
+                if (shouldEval) evaluateAndDispatch();
             } catch (Throwable t) { /* never into DSI thread */ }
         }
 
         public void updateProfile(Profile profile, int validFlag) {
             try {
-                long now = nowMs();
+                boolean warnChanged;
+                boolean shouldEval = true;
                 synchronized (LOCK) {
                     if (activeDsi != dsi || activeListener != this) return;
+                    long now = nowMs();
+                    stateRevision++;
                     if (validFlag != VALID_FLAG || profile == null) {
                         cachedProfile = null;
                         if (inFlightKind == CMD_PROFILE) {
-                            cancelRetryLocked();
+                            reconcileDeferredTimerLocked(now);
                         }
-                        return;
-                    }
-                    boolean becameHidden = (cachedProfile == null || cachedProfile.sSIDBroadcast)
-                        && !profile.sSIDBroadcast;
-                    cachedProfile = cloneProfile(profile, profile.sSIDBroadcast);
-                    if (profile.sSIDBroadcast) {
-                        profileGate.onSatisfied();
-                        unsafeProfileWarned = false;
-                        if (inFlightKind == CMD_PROFILE) {
-                            inFlightKind = CMD_NONE;
-                            inFlightSinceMs = Long.MIN_VALUE;
+                        shouldEval = (inFlightKind == CMD_NONE
+                            && !powerStandby && !CarPlaySettingsUi.isPowerStandby()
+                            && !isPausedLocked()
+                            && CarPlaySettingsUi.isWirelessCarPlayEnabled()
+                            && anyOtherKindNeededLocked(CMD_PROFILE));
+                    } else {
+                        boolean becameHidden = (cachedProfile == null || cachedProfile.sSIDBroadcast)
+                            && !profile.sSIDBroadcast;
+                        cachedProfile = cloneProfile(profile, profile.sSIDBroadcast);
+                        if (profile.sSIDBroadcast) {
+                            profileGate.onSatisfied();
+                            unsafeProfileWarned = false;
+                            if (inFlightKind == CMD_PROFILE) {
+                                inFlightKind = CMD_NONE;
+                                inFlightId = 0L;
+                                inFlightSinceMs = Long.MIN_VALUE;
+                            }
+                        } else if (becameHidden) {
+                            settleSinceMs = now;
                         }
-                    } else if (becameHidden) {
-                        settleSinceMs = now;
                     }
+                    warnChanged = consumeSsidWarningChangeLocked(now);
                 }
-                evaluateAndDispatch();
+                notifySsidWarningIfChanged(warnChanged);
+                if (shouldEval) evaluateAndDispatch();
             } catch (Throwable t) { /* never into DSI thread */ }
         }
 

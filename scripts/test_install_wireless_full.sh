@@ -378,10 +378,13 @@ grep -q 'added_after_install' "$U/mnt/app/root/rc.local" && grep -q 'my_custom_d
 ! grep -q 'wireless_si_runtime.sh' "$U/mnt/app/root/rc.local" || fail custom-rc-edit "wireless block left in rc.local"
 [ ! -e "$U/mnt/app/root/rc.local.carplay-stock" ] || fail custom-rc-edit "rc.local.carplay-stock left behind"
 
-# ---- 5. Upgrade from legacy wired-only install (incl. old 4-byte SRC_OVER-only libdm_modMain.so) ----
+# ---- 5. Upgrade from legacy wired-only install (incl. old 4-byte SRC_OVER-only libdm_modMain.so
+#          and legacy pre-MWLX static devnp-mrvl_wlan-sdiorm.so from MHI2Q-2026-10-29 / 11-04, #241) ----
 make_unit us
 cp "$U/mnt/app/eso/bin/apps/smartphone_integrator" "$U/mnt/app/eso/bin/apps/smartphone_integrator.carplay-stock"
 cp "$ROOT/deploy/smartphone_integrator/smartphone_integrator" "$U/mnt/app/eso/bin/apps/smartphone_integrator"
+cp "$U/mnt/app/armle/lib/dll/devnp-mrvl_wlan-sdiorm.so" "$U/mnt/app/armle/lib/dll/devnp-mrvl_wlan-sdiorm.so.carplay-stock"
+cp "$ROOT/deploy/wifi/runtime/driver.so" "$U/mnt/app/armle/lib/dll/devnp-mrvl_wlan-sdiorm.so"
 cp "$U/mnt/app/eso/lib/libdm_modMain.so" "$U/mnt/app/eso/lib/libdm_modMain.so.carplay-stock"
 python3 - "$U/mnt/app/eso/lib/libdm_modMain.so" <<'PY'
 import sys, binascii
@@ -399,9 +402,12 @@ for profile in pf.conf pf.ecm0.conf pf.mlan0.conf pf.ppp0.conf; do
     cp "$U/mnt/system/etc/$profile" "$U/mnt/system/etc/$profile.carplay-stock"
     cp "$ROOT/deploy/pf/patched/$profile" "$U/mnt/system/etc/$profile"
 done
-run_install "cat $T/us" || fail wired-upgrade "upgrade from wired failed"
+run_install "cat $T/us" || fail wired-upgrade "upgrade from wired + legacy pre-MWLX Wi-Fi failed"
 cmp -s "$U/mnt/app/eso/bin/apps/smartphone_integrator" "$MOD/carplay/wireless/si_startup" || fail wired-upgrade "SI not upgraded to si_startup"
 cmp -s "$U/mnt/app/eso/bin/apps/smartphone_integrator.carplay-stock" "$US_APP/eso/bin/apps/smartphone_integrator" || fail wired-upgrade "stock SI backup lost"
+grep -a -q 'MWLX' "$U/mnt/app/armle/lib/dll/devnp-mrvl_wlan-sdiorm.so" || fail wired-upgrade "legacy pre-MWLX Wi-Fi driver not upgraded to MWLX"
+cmp -s "$U/mnt/app/armle/lib/dll/devnp-mrvl_wlan-sdiorm.so.carplay-stock" "$US_APP/armle/lib/dll/devnp-mrvl_wlan-sdiorm.so" ||
+    fail wired-upgrade "Wi-Fi stock backup lost on legacy upgrade"
 [ "$(cmp -l "$U/mnt/app/eso/lib/libdm_modMain.so" "$US_APP/eso/lib/libdm_modMain.so" | wc -l | tr -d ' ')" = 24 ] ||
     fail wired-upgrade "legacy 4-byte libdm_modMain.so was not upgraded to 24-byte patch"
 cmp -s "$U/mnt/app/eso/lib/libdm_modMain.so.carplay-stock" "$US_APP/eso/lib/libdm_modMain.so" ||
@@ -410,6 +416,32 @@ for profile in pf.conf pf.ecm0.conf pf.mlan0.conf pf.ppp0.conf; do
     cmp -s "$U/mnt/system/etc/$profile" "$PF_REFERENCE/$profile" || fail wired-upgrade "pf $profile not upgraded to wireless"
     cmp -s "$U/mnt/system/etc/$profile.carplay-stock" "$PF_STOCK/$profile" || fail wired-upgrade "pf stock backup lost"
 done
+# Standalone AND inline uninstall from legacy pre-MWLX Wi-Fi driver restore byte-exact stock (#241)
+for mode in standalone inline; do
+    make_unit us
+    cp "$U/mnt/app/armle/lib/dll/devnp-mrvl_wlan-sdiorm.so" "$U/mnt/app/armle/lib/dll/devnp-mrvl_wlan-sdiorm.so.carplay-stock"
+    cp "$ROOT/deploy/wifi/runtime/driver.so" "$U/mnt/app/armle/lib/dll/devnp-mrvl_wlan-sdiorm.so"
+    if [ "$mode" = standalone ]; then
+        run_uninstall || fail "legacy-wifi-$mode" "standalone uninstall from legacy pre-MWLX Wi-Fi driver failed"
+    else
+        E2P_READ="cat $unit_train" CARPLAY_SAVE_WAIT=0 CARPLAY_MICROPYTHON=$MP "$SH" "$T/mod/custom.sh" uninstall > "$T/log" 2>&1 ||
+            fail "legacy-wifi-$mode" "inline uninstall from legacy pre-MWLX Wi-Fi driver failed"
+    fi
+    cmp -s "$U/mnt/app/armle/lib/dll/devnp-mrvl_wlan-sdiorm.so" "$US_APP/armle/lib/dll/devnp-mrvl_wlan-sdiorm.so" ||
+        fail "legacy-wifi-$mode" "stock Wi-Fi driver not restored from legacy driver"
+    [ ! -e "$U/mnt/app/armle/lib/dll/devnp-mrvl_wlan-sdiorm.so.carplay-stock" ] ||
+        fail "legacy-wifi-$mode" "Wi-Fi stock backup left behind"
+done
+# ER P5092 (MU1329) exact #241 scenario: legacy pre-MWLX Wi-Fi driver upgrades cleanly to MWLX
+if [ -d "$ER_DIR" ]; then
+    make_unit er
+    cp "$U/mnt/app/armle/lib/dll/devnp-mrvl_wlan-sdiorm.so" "$U/mnt/app/armle/lib/dll/devnp-mrvl_wlan-sdiorm.so.carplay-stock"
+    cp "$ROOT/deploy/wifi/runtime/driver.so" "$U/mnt/app/armle/lib/dll/devnp-mrvl_wlan-sdiorm.so"
+    run_install "cat $T/er" || fail er-legacy-wifi "ER P5092 upgrade over legacy pre-MWLX Wi-Fi failed"
+    grep -a -q 'MWLX' "$U/mnt/app/armle/lib/dll/devnp-mrvl_wlan-sdiorm.so" || fail er-legacy-wifi "ER P5092 Wi-Fi not upgraded to MWLX"
+    cmp -s "$U/mnt/app/armle/lib/dll/devnp-mrvl_wlan-sdiorm.so.carplay-stock" "$ER_DIR/devnp-mrvl_wlan-sdiorm.so" ||
+        fail er-legacy-wifi "ER P5092 Wi-Fi stock backup lost"
+fi
 
 # Native integer reader/writer stand-ins for firmware fixtures.
 cat > "$T/wifi-reader" <<'EOF'
@@ -435,8 +467,10 @@ if [ -d "$ER_DIR" ]; then
 make_unit er
 echo 11 > "$U/tmp/3"
 echo 8 > "$U/tmp/4"
+echo 1 > "$U/tmp/5"
 wifi_install || fail er-p5092 "ER P5092 install failed"
-[ "$(cat "$U/tmp/writes")" = $'3=1\n4=15' ] || fail er-p5092 "missing fresh Wi-Fi defaults"
+[ "$(cat "$U/tmp/writes")" = $'3=1\n4=15\n5=0' ] || fail er-p5092 "missing fresh Wi-Fi defaults"
+[ "$(cat "$U/tmp/5")" = 0 ] || fail er-p5092 "ED-MAC not disabled on ER P5092"
 grep -q "Wireless CarPlay installed" "$T/log" || fail er-p5092 "wireless did not activate on ER P5092"
 grep -a -q 'BTGX' "$U/mnt/app/eso/bin/apps/btstack" || fail er-p5092 "ER btstack not grafted"
 grep -a -q 'SIHX' "$U/mnt/app/root/si-wireless/smartphone_integrator" || fail er-p5092 "ER wireless SI not patched"
@@ -688,17 +722,33 @@ grep -q -- '--install-cache' "$PREP_LOG" || fail auto-upgrade "upgrade missing -
 # Simulate a successful command whose power readback did not change.
 echo 11 > "$U/tmp/3"
 echo 8 > "$U/tmp/4"
+echo 1 > "$U/tmp/5"
 if IGNORE_WRITE=4=15 wifi_install; then fail wifi-settings "accepted failed readback"; fi
-[ "$(cat "$U/tmp/3")" = 11 ] && [ "$(cat "$U/tmp/4")" = 8 ] || fail wifi-settings "rollback failed"
+[ "$(cat "$U/tmp/3")" = 11 ] && [ "$(cat "$U/tmp/4")" = 8 ] && [ "$(cat "$U/tmp/5")" = 1 ] ||
+    fail wifi-settings "rollback failed on power error"
 [ ! -f "$U/mnt/persist/carplay/wifi_channel_pending" ] || fail wifi-settings "stale channel flag after rollback"
 rm "$U/tmp/writes"
+# Simulate ED-MAC readback failure: must roll back channel, power, and ED-MAC.
+if IGNORE_WRITE=5=0 wifi_install; then fail wifi-settings "accepted failed ED-MAC readback"; fi
+[ "$(cat "$U/tmp/3")" = 11 ] && [ "$(cat "$U/tmp/4")" = 8 ] && [ "$(cat "$U/tmp/5")" = 1 ] ||
+    fail wifi-settings "rollback failed on ED-MAC error"
+[ ! -f "$U/mnt/persist/carplay/wifi_channel_pending" ] || fail wifi-settings "stale channel flag after ED-MAC rollback"
+rm "$U/tmp/writes"
 wifi_install || fail wifi-settings "upgrade failed"
-[ "$(cat "$U/tmp/writes")" = $'3=1\n4=15' ] || fail wifi-settings "wrong integer writes"
+[ "$(cat "$U/tmp/writes")" = $'3=1\n4=15\n5=0' ] || fail wifi-settings "wrong integer writes"
 [ "$(cat "$U/mnt/persist/carplay/wifi_channel_pending")" = 1 ] || fail wifi-settings "wrong pending channel"
 [ "$(cat "$U/mnt/persist/carplay/pairing/key4")" = keep-key ] || fail wifi-settings "pairing lost"
 rm "$U/tmp/writes"
 wifi_install || fail wifi-settings "repeat request failed"
 [ ! -f "$U/tmp/writes" ] || fail wifi-settings "redundant writes"
+# Absent key 5 (e.g. US/CN) must NOT block channel/power updates or create key 5.
+echo 11 > "$U/tmp/3"
+echo 9 > "$U/tmp/4"
+rm -f "$U/tmp/5"
+wifi_install || fail wifi-settings "absent ED-MAC key broke upgrade"
+[ "$(cat "$U/tmp/writes")" = $'3=1\n4=15' ] && [ ! -e "$U/tmp/5" ] ||
+    fail wifi-settings "unexpected ED-MAC write when key 5 absent"
+rm "$U/tmp/writes"
 echo 11 > "$U/tmp/3"
 rm "$U/tmp/4"
 wifi_install || fail wifi-settings "missing persistence broke upgrade"
@@ -887,6 +937,89 @@ grep -q "USB coding (5F byte 19 = 0xe4): iPod" "$T/log" ||
     fail usb-coding "ipod status line missing from installer output"
 ! grep -q "WARN: 5F coding byte 19" "$T/log" ||
     fail usb-coding "unexpected USB coding warning when byte 19 is iPod"
+
+# ---- 14b. Legacy 4-byte SI migration without .carplay-stock (#175) ----
+BUNDLE_DIR="$ROOT/deploy/experimental/usb_replug_recovery/bundle_mu1316_p5087"
+if [ -f "$BUNDLE_DIR/payload/smartphone_integrator" ] && [ -f "$BUNDLE_DIR/stock/smartphone_integrator" ]; then
+    # Case A: legacy 4-byte SI + .usb-replug-stock, NO .carplay-stock -> install -> reinstall -> both uninstalls
+    for uninst_kind in main card; do
+        make_unit us
+        cp "$BUNDLE_DIR/payload/smartphone_integrator" "$U/mnt/app/eso/bin/apps/smartphone_integrator"
+        cp "$BUNDLE_DIR/stock/smartphone_integrator" "$U/mnt/app/eso/bin/apps/smartphone_integrator.usb-replug-stock"
+        rm -f "$U/mnt/app/eso/bin/apps/smartphone_integrator.carplay-stock"
+        run_install "cat $T/us" || fail si-legacy-bundle "install ($uninst_kind) failed"
+        cmp -s "$U/mnt/app/eso/bin/apps/smartphone_integrator.carplay-stock" "$BUNDLE_DIR/stock/smartphone_integrator" ||
+            fail si-legacy-bundle ".carplay-stock is not pure stock ($uninst_kind)"
+        run_install "cat $T/us" || fail si-legacy-bundle "reinstall ($uninst_kind) failed"
+        if [ "$uninst_kind" = main ]; then
+            E2P_READ="cat $T/us" CARPLAY_SAVE_WAIT=0 CARPLAY_MICROPYTHON="$MP" "$SH" "$T/mod/custom.sh" uninstall > "$T/log" 2>&1 ||
+                fail si-legacy-bundle "main uninstall failed"
+        else
+            run_uninstall "cat $T/us" || fail si-legacy-bundle "card uninstall failed"
+        fi
+        cmp -s "$U/mnt/app/eso/bin/apps/smartphone_integrator" "$BUNDLE_DIR/stock/smartphone_integrator" ||
+            fail si-legacy-bundle "restored SI is not exact pure stock ($uninst_kind)"
+    done
+
+    # Case B: legacy 4-byte SI with NO .carplay-stock AND NO .usb-replug-stock -> lossless stock recovery
+    make_unit us
+    cp "$BUNDLE_DIR/payload/smartphone_integrator" "$U/mnt/app/eso/bin/apps/smartphone_integrator"
+    rm -f "$U/mnt/app/eso/bin/apps/smartphone_integrator.carplay-stock" "$U/mnt/app/eso/bin/apps/smartphone_integrator.usb-replug-stock"
+    run_install "cat $T/us" || fail si-legacy-nobak "install without any backup failed"
+    cmp -s "$U/mnt/app/eso/bin/apps/smartphone_integrator.carplay-stock" "$BUNDLE_DIR/stock/smartphone_integrator" ||
+        fail si-legacy-nobak "reconstructed .carplay-stock is not exact pure stock"
+    run_install "cat $T/us" || fail si-legacy-nobak "reinstall failed"
+    run_uninstall "cat $T/us" || fail si-legacy-nobak "card uninstall failed"
+    cmp -s "$U/mnt/app/eso/bin/apps/smartphone_integrator" "$BUNDLE_DIR/stock/smartphone_integrator" ||
+        fail si-legacy-nobak "restored SI is not exact pure stock"
+
+    # Case C: already Round-2 full SI without any backup -> preflight must refuse cleanly
+    make_unit us
+    cp "$ROOT/deploy/smartphone_integrator/smartphone_integrator" "$U/mnt/app/eso/bin/apps/smartphone_integrator"
+    rm -f "$U/mnt/app/eso/bin/apps/smartphone_integrator.carplay-stock" "$U/mnt/app/eso/bin/apps/smartphone_integrator.usb-replug-stock"
+    if run_install "cat $T/us"; then
+        fail si-full-nobak "install wrongly accepted unbacked-up full SI"
+    fi
+    grep -q "already modified without a verifiable stock backup" "$T/log" ||
+        fail si-full-nobak "missing preflight refusal message"
+    [ ! -e "$U/mnt/app/eso/bin/apps/smartphone_integrator.carplay-stock" ] ||
+        fail si-full-nobak "refused install created .carplay-stock"
+
+    # Case D: HEAD-era legacy 4-byte .carplay-stock + wireless launcher -> auto-repaired on install & both uninstalls
+    for action_kind in install main card; do
+        make_unit us
+        run_install "cat $T/us" || fail si-legacy-bak "seed install ($action_kind) failed"
+        cp "$BUNDLE_DIR/payload/smartphone_integrator" "$U/mnt/app/eso/bin/apps/smartphone_integrator.carplay-stock"
+        if [ "$action_kind" = install ]; then
+            run_install "cat $T/us" || fail si-legacy-bak "install repair failed"
+            cmp -s "$U/mnt/app/eso/bin/apps/smartphone_integrator.carplay-stock" "$BUNDLE_DIR/stock/smartphone_integrator" ||
+                fail si-legacy-bak "repaired .carplay-stock is not pure stock"
+        elif [ "$action_kind" = main ]; then
+            E2P_READ="cat $T/us" CARPLAY_SAVE_WAIT=0 CARPLAY_MICROPYTHON="$MP" "$SH" "$T/mod/custom.sh" uninstall > "$T/log" 2>&1 ||
+                fail si-legacy-bak "main uninstall repair failed"
+            cmp -s "$U/mnt/app/eso/bin/apps/smartphone_integrator" "$BUNDLE_DIR/stock/smartphone_integrator" ||
+                fail si-legacy-bak "main uninstall did not restore exact pure stock"
+        else
+            run_uninstall "cat $T/us" || fail si-legacy-bak "card uninstall repair failed"
+            cmp -s "$U/mnt/app/eso/bin/apps/smartphone_integrator" "$BUNDLE_DIR/stock/smartphone_integrator" ||
+                fail si-legacy-bak "card uninstall did not restore exact pure stock"
+        fi
+    done
+
+    # Case E: Symlinked live SI or .usb-replug-stock refused at preflight
+    make_unit us
+    mv "$U/mnt/app/eso/bin/apps/smartphone_integrator" "$U/mnt/app/eso/bin/apps/smartphone_integrator.orig"
+    ln -s "$U/mnt/app/eso/bin/apps/smartphone_integrator.orig" "$U/mnt/app/eso/bin/apps/smartphone_integrator"
+    if run_install "cat $T/us"; then
+        fail si-symlink "install wrongly accepted symlinked live SI"
+    fi
+    make_unit us
+    cp "$ROOT/deploy/smartphone_integrator/smartphone_integrator" "$U/mnt/app/eso/bin/apps/smartphone_integrator"
+    ln -s "$BUNDLE_DIR/stock/smartphone_integrator" "$U/mnt/app/eso/bin/apps/smartphone_integrator.usb-replug-stock"
+    if run_install "cat $T/us"; then
+        fail si-symlink "install wrongly accepted symlinked .usb-replug-stock"
+    fi
+fi
 
 # Verify release ZIP archives have flat mod/ at root (no outer *_MoreIncredibleBash wrapper)
 STAMP=$(sed -n 's/^stamp=//p' "$MOD/carplay/build_info.txt")
