@@ -179,6 +179,8 @@ int main(void) {
     presenter.image_target_texture=refresh;
     pthread_mutex_init(&presenter.gl_lock,NULL); presenter.gl_lock_initialized=1;
     assert(unsetenv("DISABLE_SIGNATURE")==0);
+    assert(unsetenv("ALTSCREEN_LOADER_MODE")==0);
+    assert(unsetenv("ALTSCREEN_LOADER_MIN_MS")==0);
     assert(screen_egl_present_start_loader(&presenter)==0);
     assert(presenter.loader_show_signature);
     assert(loader_posts>=1 && fabsf(first_loader_time-PRISM_START_MS/1000.0f)<0.001f);
