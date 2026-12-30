@@ -363,14 +363,14 @@ public final class SoundControlUi {
         threeDResendsLeft = 0;
     }
 
-    static void applySurroundOnOffFromProfile(boolean on) {
-        if (!surroundSupported()) return;
+    static boolean applySurroundOnOffFromProfile(boolean on) {
+        if (!surroundSupported()) return false;
         surroundResendsLeft = 0;
         threeDResendsLeft = 0;
         ChoiceModel m = surroundModel;
-        if (m != null) {
-            m.itemSelected(on ? 1 : 0, surroundTerminal);
-        }
+        if (m == null) return false;
+        m.itemSelected(on ? 1 : 0, surroundTerminal);
+        return true;
     }
 
     static int getAmpSurroundLevelValue() {
@@ -378,23 +378,25 @@ public final class SoundControlUi {
         return m != null ? m.getValue() : SoundProcessingProfiles.getSurroundMin();
     }
 
-    static void applySurroundLevelDeltaFromProfile(int delta) {
-        if (!surroundSupported() || delta == 0) return;
+    static boolean applySurroundLevelDeltaFromProfile(int delta) {
+        if (!surroundSupported() || delta == 0) return false;
         RangeModel m = surroundLevelModel;
-        if (m == null) return;
+        if (m == null) return false;
         if (delta > 0) {
             m.increment(delta, surroundTerminal);
         } else {
             m.decrement(-delta, surroundTerminal);
         }
+        return true;
     }
 
-    static void applyThreeDModeFromProfile(int mode) {
-        if (!surroundSupported()) return;
+    static boolean applyThreeDModeFromProfile(int mode) {
+        if (!surroundSupported()) return false;
         ChoiceModel td = threeDModel;
-        if (td == null) return;
+        if (td == null) return false;
         savedThreeDMode = mode;
         td.itemSelected(mode, surroundTerminal);
+        return true;
     }
 
     static int medialForSurroundRange(int min, int max) {
@@ -672,6 +674,7 @@ public final class SoundControlUi {
                 this.models[i] = m;
                 surroundModel = m;
                 restoreSurround();
+                SoundProcessingProfiles.onAmpModelCreated();
                 return;
             }
             if (i == INDEX_SURROUND_LEVEL) {
@@ -688,6 +691,7 @@ public final class SoundControlUi {
                 };
                 this.models[i] = m;
                 surroundLevelModel = m;
+                SoundProcessingProfiles.onAmpModelCreated();
                 return;
             }
             if (i == INDEX_THREE_D) {
@@ -717,6 +721,7 @@ public final class SoundControlUi {
                 this.models[i] = m;
                 threeDModel = m;
                 restoreSurround();
+                SoundProcessingProfiles.onAmpModelCreated();
                 return;
             }
             if (i == INDEX_GEN_SOUND_PROC) {
