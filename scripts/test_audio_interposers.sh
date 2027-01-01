@@ -22,6 +22,8 @@ fi
 "$audio_test_dir/audio_interposers" mic-gain
 "$audio_test_dir/audio_interposers" stop-quarantine
 "$audio_test_dir/audio_interposers" sad-512
+"$audio_test_dir/audio_interposers" speaker-diag 6
+"$audio_test_dir/audio_interposers" speaker-diag 8
 "$audio_test_dir/audio_interposers" audio-cfg-trims
 "$audio_test_dir/audio_interposers" scene-lookahead
 for policy in 0 missing invalid 1; do

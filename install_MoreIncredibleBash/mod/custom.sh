@@ -957,13 +957,20 @@ patch_lang() {
     backup_once "$LANG_ZIP" "$LANG_ZIP.carplay-stock" || return 0
     rm -f "$LANG_ZIP.carplay-new"
     vehicle_card_marker=/mnt/app/root/hooks/carplay_vehicle_card_legacy
-    if "$mp" -X heapsize=32M "$RES/carplay_lang.py" "$LANG_ZIP" "$vehicle_card_marker" ||
-       "$mp" "$RES/carplay_lang.py" "$LANG_ZIP" "$vehicle_card_marker"; then
-        chmod 644 "$LANG_ZIP" 2>/dev/null || true
-    else
+    lang_rc=0
+    "$mp" -X heapsize=32M "$RES/carplay_lang.py" "$LANG_ZIP" "$vehicle_card_marker" || lang_rc=$?
+    if [ "$lang_rc" -ne 0 ] && [ "$lang_rc" -ne 10 ]; then
+        lang_rc=0
+        "$mp" "$RES/carplay_lang.py" "$LANG_ZIP" "$vehicle_card_marker" || lang_rc=$?
+    fi
+    chmod 644 "$LANG_ZIP" 2>/dev/null || true
+    if [ "$lang_rc" -ne 0 ]; then
         rm -f "$LANG_ZIP.carplay-new"
-        chmod 644 "$LANG_ZIP" 2>/dev/null || true
-        echo "  WARN CarPlay texts not added - settings rows will have NO labels"
+        if [ "$lang_rc" -eq 10 ]; then
+            echo "  WARN some CarPlay language tables were skipped; existing labels preserved"
+        else
+            echo "  WARN CarPlay language patch failed (rc=$lang_rc)"
+        fi
     fi
 }
 

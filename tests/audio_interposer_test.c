@@ -33,6 +33,8 @@ static int test_cond_wait(pthread_cond_t *, pthread_mutex_t *);
 
 static int setup_verbose, setup_lines;
 static char setup_log[1024];
+static unsigned speaker_rejections, qsa_pcm_lines;
+static char speaker_rejection_log[256], qsa_pcm_log[256];
 static const char *test_player = "";
 const char *ap_status(int status) { (void)status; return ""; }
 bool log_verbose(void) { return setup_verbose != 0; }
@@ -43,11 +45,18 @@ void media_nav_get_bundle_id(char *out, size_t size)
 void log_write(log_level_t level, const char *module, const char *fmt, ...)
 {
     va_list ap;
-    if (level != LOG_LEVEL_WARN || !strstr(fmt, "audio SETUP seq=")) return;
     va_start(ap, fmt);
-    vsnprintf(setup_log, sizeof(setup_log), fmt, ap);
+    if (level == LOG_LEVEL_WARN && strstr(fmt, "audio SETUP seq=")) {
+        vsnprintf(setup_log, sizeof(setup_log), fmt, ap);
+        ++setup_lines;
+    } else if (strstr(fmt, "speaker test rejected")) {
+        vsnprintf(speaker_rejection_log, sizeof(speaker_rejection_log), fmt, ap);
+        ++speaker_rejections;
+    } else if (strstr(fmt, "audio sink: qsa pcm ")) {
+        vsnprintf(qsa_pcm_log, sizeof(qsa_pcm_log), fmt, ap);
+        ++qsa_pcm_lines;
+    }
     va_end(ap);
-    ++setup_lines;
 }
 
 int cp_wireless_audio_asbd(uint64_t fmt, uint32_t *asbd, uint32_t *bits_out)
@@ -65,6 +74,7 @@ int hook_http210_set_request_fallback(void *router, void *expected_stock,
 
 static int allocation_fail, params_failures, readback_bad, nonblock_fail;
 static int native_writes, params_calls, cancelled_write, short_error, probe_during_params;
+static ssize_t short_error_bytes = 48;
 static snd_pcm_t media_device = { 1 }, phone_device = { 2 }, mic_device = { 3 };
 static const void *last_write_buffer;
 static size_t last_write_bytes;
@@ -266,7 +276,7 @@ static ssize_t native_write(snd_pcm_t *h, const void *data, size_t bytes)
         pthread_mutex_unlock(&spa_pcm_sink.lock);
         return 48;
     }
-    if (short_error) { errno = EIO; return 48; }
+    if (short_error) { errno = EIO; return short_error_bytes; }
     return (ssize_t)bytes;
 }
 static snd_pcm_channel_params_t stereo_params(void)
@@ -285,6 +295,78 @@ static void configure_ok(void)
     snd_pcm_channel_params_t p = stereo_params();
     assert(snd_pcm_plugin_params(&media_device, &p) == 0);
     assert(spa_pcm_sink.paramsState == SPA_PCM_PARAMS_READY);
+}
+
+static void speaker_diag_fixture(unsigned channels)
+{
+    size_t i;
+    const int32_t *pcm;
+    unsigned peak[8];
+    const char *peaks;
+
+    assert(!setenv(SPA_AUDIO_EXTERNAL_AMP_ENV, "1", 1));
+    assert(!setenv(SPA_AUDIO_ENV, "1", 1));
+    assert(!setenv(SPA_AUDIO_ATMOS_ENV, channels == 8 ? "1" : "0", 1));
+    assert(!setenv(SPA_AUDIO_ATMOS_MODE_ENV, "passthrough", 1));
+    assert(spa_audio_requested_output_channels() == channels);
+    assert(!pipe(poll_pipe));
+    spa_pcm_sink.handle = &media_device;
+    device_max_voices = (int)channels;
+    configure_ok();
+    assert(device_setup.format.voices == (int)channels);
+
+    spa_audio_set_speaker_test(1, 6, 3500);
+    assert(snd_pcm_plugin_write(&media_device, source_pcm, sizeof(source_pcm)) ==
+           sizeof(source_pcm));
+    assert(last_write_bytes == 768 * channels * sizeof(*pcm));
+    pcm = last_write_buffer;
+    if (channels == 6) {
+        for (i = 0; i < 768 * channels; i++) assert(pcm[i] == 0);
+        assert(strstr(speaker_rejection_log, "ch=6 freq=3500Hz qsa_channels=6"));
+        assert(snd_pcm_plugin_write(&media_device, source_pcm, sizeof(source_pcm)) ==
+               sizeof(source_pcm));
+        assert(speaker_rejections == 1 && qsa_pcm_lines == 0);
+
+        device_max_voices = 2;
+        configure_ok();
+        assert(!spa_pcm_sink.expandedParams && device_setup.format.voices == 2);
+        assert(snd_pcm_plugin_write(&media_device, source_pcm, sizeof(source_pcm)) ==
+               sizeof(source_pcm));
+        assert(last_write_buffer == source_pcm);
+        assert(strstr(speaker_rejection_log, "ch=6 freq=3500Hz qsa_channels=2"));
+        assert(speaker_rejections == 2 && qsa_pcm_lines == 0);
+    } else {
+        assert(speaker_rejections == 0 && qsa_pcm_lines == 1);
+        assert(strstr(qsa_pcm_log, "channels=8 format=S32_LE test_ch=6 test_hz=3500"));
+        assert(strstr(qsa_pcm_log, "accepted_frames=768"));
+        for (i = 0; i < 768 * channels; i++) {
+            if (i % channels != 6) assert(pcm[i] == 0);
+        }
+        assert(pcm[channels + 6] > 0);
+
+        /* Accept two frames, then stop. The later, larger samples must not
+         * count towards the peak and the write error must reach the caller. */
+        spa_audio_set_speaker_test(1, 7, 3500);
+        short_error_bytes = 2 * channels * sizeof(*pcm);
+        short_error = 1;
+        assert(snd_pcm_plugin_write(&media_device, source_pcm, sizeof(source_pcm)) ==
+               2 * 2 * sizeof(*source_pcm));
+        assert(errno == EIO && qsa_pcm_lines == 2);
+        assert(strstr(qsa_pcm_log, "channels=8 format=S32_LE test_ch=7 test_hz=3500"));
+        assert(strstr(qsa_pcm_log, "accepted_frames=2"));
+        peaks = strstr(qsa_pcm_log, "peak=");
+        assert(peaks && sscanf(peaks, "peak=[%u,%u,%u,%u,%u,%u,%u,%u]",
+                               &peak[0], &peak[1], &peak[2], &peak[3], &peak[4],
+                               &peak[5], &peak[6], &peak[7]) == 8);
+        pcm = last_write_buffer;
+        for (i = 0; i < 7; i++) assert(peak[i] == 0);
+        assert(pcm[2 * channels + 7] > pcm[channels + 7]);
+        assert(peak[7] == (unsigned)pcm[channels + 7] && peak[7] > 0);
+    }
+    assert(!snd_pcm_close(&media_device));
+    close(poll_pipe[0]);
+    close(poll_pipe[1]);
+    printf("audio_interposer_test: speaker diagnostics %uch PASS\n", channels);
 }
 static unsigned metadata_channels,metadata_bits,metadata_rate;
 static int native_metadata(void *self,uint32_t channels,uint32_t bits,uint32_t rate,int encryption,int codec)
@@ -4334,6 +4416,10 @@ int main(int argc, char **argv)
     }
     if (argc == 2 && !strcmp(argv[1], "sad-512")) {
         sad_512_cold_bootstrap_fixture();
+        return 0;
+    }
+    if (argc == 3 && !strcmp(argv[1], "speaker-diag")) {
+        speaker_diag_fixture((unsigned)atoi(argv[2]));
         return 0;
     }
     if (argc == 2 && !strcmp(argv[1], "audio-cfg-trims")) {

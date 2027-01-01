@@ -598,11 +598,15 @@ public final class SoundControlUi {
             MODEL_CP51_SURROUND, MODEL_CP51_HEIGHT, MODEL_CP512_HBM,
             MODEL_CP20_CENTRE, MODEL_CP20_REAR,
             MODEL_CP51_CENTRE, MODEL_CP51_REAR,
-            MODEL_CP512_CENTRE, MODEL_CP512_REAR, MODEL_CP51_CM, MODEL_CP512_CM
+            MODEL_CP512_CENTRE, MODEL_CP512_REAR, MODEL_CP51_CM, MODEL_CP512_CM,
+            MODEL_DIAG_TEST_ON, MODEL_DIAG_CHANNEL, MODEL_DIAG_FREQUENCY
         };
 
         Bank() {
-            int need = INDEX_CP512_CM + 1;
+            int need = this.models.length;
+            for (int k = 0; k < EXTRA_MODELS.length; k++) {
+                need = Math.max(need, EXTRA_MODELS[k] % 100000 + 1);
+            }
             if (this.models.length < need) {
                 HMIModel[] grown = new HMIModel[need];
                 System.arraycopy(this.models, 0, grown, 0, this.models.length);
@@ -611,9 +615,7 @@ public final class SoundControlUi {
             int origLen = this.modelIDs.length;
             int[] ids = new int[origLen + EXTRA_MODELS.length];
             System.arraycopy(this.modelIDs, 0, ids, 0, origLen);
-            for (int k = 0; k < EXTRA_MODELS.length; k++) {
-                ids[origLen + k] = EXTRA_MODELS[k];
-            }
+            System.arraycopy(EXTRA_MODELS, 0, ids, origLen, EXTRA_MODELS.length);
             this.modelIDs = ids;
         }
 

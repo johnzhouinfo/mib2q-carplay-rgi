@@ -4,7 +4,7 @@
 # Off from slot 303, uk/ua alias, English for an unknown locale, other entries
 # byte-identical, idempotent, someone else's text in the slots never overwritten.
 # python3 tests/upmix_lang_test.py
-import ast, os, re, sys, tempfile
+import ast, os, re, sys, tempfile, zipfile
 here = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(here, "..", "deploy", "lang"))
 import ldzip, upmix_lang
@@ -40,7 +40,8 @@ ru, raw = strings(z, "resources/HMIToneEvoHigh/strings_ru_RU.data")
 assert ru[1000:1009] == ["CarPlay UpMix", "vykl"] + upmix_lang.LEVELS["ru"] + upmix_lang.SURROUND_EXTRAS["ru"] + [upmix_lang.CM_TEXTS["ru"][0]], ru[1000:1009]
 assert ru[1009] == ""
 assert ru[1010:1055] == upmix_lang.SOUND_PROC_TEXTS["ru"], ru[1010:1055]
-assert len(ru) == 1055
+assert ru[1055:upmix_lang.DIAG_SLOT] == [""] * (upmix_lang.DIAG_SLOT - 1055)
+assert ru[upmix_lang.DIAG_SLOT:] == list(upmix_lang.DIAG_TEXTS)
 assert ru[897:1000] == [""] * 103 and ru[:897] == strings(z, "resources/HMIToneEvoHigh/strings_ru_RU.data")[0][:897]
 
 # uk_UA and ua_UA both resolve to Ukrainian across Tone and Connectivity
@@ -100,12 +101,14 @@ assert upmix_lang.cm_texts("zh_CN")[25] != upmix_lang.cm_texts("en")[25] and upm
 assert upmix_lang.cm_texts("ja_JP")[38] != "Controls" and upmix_lang.cm_texts("ko_KR") == upmix_lang.cm_texts("en")
 
 # Verify English texts match Java FALLBACK_TEXTS slot-for-slot (no menu label drift)
-def extract_java_fallback(rel_path):
+def extract_java_fallback(rel_path, field="FALLBACK_TEXTS"):
     src = open(os.path.join(here, "..", rel_path), "r", encoding="utf-8").read()
-    m = re.search(r"FALLBACK_TEXTS\s*=\s*new String\[\]\{(.*?)\};", src, re.S)
-    assert m, f"FALLBACK_TEXTS not found in {rel_path}"
+    m = re.search(r"\b" + field + r"\s*=\s*new String\[\]\{(.*?)\};", src, re.S)
+    assert m, f"{field} not found in {rel_path}"
     return re.findall(r'"((?:[^"\\]|\\.)*)"', m.group(1))
 
+assert list(upmix_lang.DIAG_TEXTS) == extract_java_fallback(
+    "java_patch/com/luka/carplay/tone/SoundProcessingMenu.java", "DIAG_FALLBACK_TEXTS")
 assert upmix_lang.cm_texts("en_US") == extract_java_fallback(
     "java_patch/com/luka/carplay/connectivity/CarPlaySettingsUi.java")
 assert upmix_lang.SOUND_PROC_TEXTS["en"] == extract_java_fallback(
@@ -182,6 +185,41 @@ for slot in range(1604, 1622):
     assert upmix_lang.patch(z, marker) == 1 and open(z, "rb").read() == conflict, slot
     assert not os.path.exists(marker)
 open(z, "wb").write(once)
+
+# P1404 can have the December 21 layout and the retained December 17 tail
+# together. The diagnostic dropdown values also need real Tone resources.
+with tempfile.TemporaryDirectory() as temp:
+    lang_zip = os.path.join(temp, "lang_data.zip")
+    locales = ("en_CN", "zh_CN", "zh_HK")
+    retired = ("Current Consumption", "\u77ac\u65f6\u6cb9\u8017", "\u5373\u6642\u6cb9\u8017")
+    unrelated = os.urandom(4 * 1024 * 1024)
+    with zipfile.ZipFile(lang_zip, "w", zipfile.ZIP_DEFLATED) as f:
+        f.comment = b"CN language table fixture"
+        f.writestr("resources/unrelated.bin", unrelated)
+        for loc, current in zip(locales, retired):
+            labels = upmix_lang.cm_texts(loc)
+            old = (labels[:96] + upmix_lang._cm_old_card_texts(loc)[13:]
+                   + [current] + labels[104:])
+            f.writestr(f"resources/HMIConnectivityEvoHigh/strings_{loc}.data",
+                       ldzip.d_pack([""] * 1500 + old, bytearray(1500 + len(old))))
+            f.writestr(f"resources/HMIToneEvoHigh/strings_{loc}.data", table("Off"))
+    with open(lang_zip, "rb") as f:
+        before_payload = ldzip.zip_index(f)[0]
+        f.seek(before_payload[-1])
+        before_body = f.read(before_payload[3])
+    assert upmix_lang.patch(lang_zip) == 0
+    with zipfile.ZipFile(lang_zip) as f:
+        assert f.testzip() is None and f.read("resources/unrelated.bin") == unrelated
+    with open(lang_zip, "rb") as f:
+        after_payload = ldzip.zip_index(f)[0]
+        assert before_payload == after_payload
+        f.seek(after_payload[-1])
+        assert f.read(after_payload[3]) == before_body
+    for loc in locales:
+        cm, _ = strings(lang_zip, f"resources/HMIConnectivityEvoHigh/strings_{loc}.data")
+        tone, _ = strings(lang_zip, f"resources/HMIToneEvoHigh/strings_{loc}.data")
+        assert cm[1500:] == upmix_lang.cm_texts(loc)
+        assert tone[1900:1926] == list(upmix_lang.DIAG_TEXTS)
 
 # MicroPython compatibility guard: pure ASCII and no bytearray subscript deletion (del x[...])
 for _script in ("upmix_lang.py", "ldzip.py"):

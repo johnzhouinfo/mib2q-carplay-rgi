@@ -102,6 +102,55 @@ def inflate(data):
     return bytes(out)
 
 # ---- minimal zip read: keep method/crc/usize + raw (possibly compressed) bytes ----
+def read_exact(f, size):
+    data = f.read(size)
+    if len(data) != size:
+        raise ValueError("Truncated language ZIP")
+    return data
+
+def zip_index(f):
+    """Index a language ZIP without loading its entry bodies."""
+    f.seek(0, 2)
+    size = f.tell()
+    if size < 22:
+        raise ValueError("Missing language ZIP directory")
+    f.seek(size - 22)
+    footer = read_exact(f, 22)
+    if not footer.startswith(b"PK\x05\x06") or footer[-2:] != b"\x00\x00":
+        f.seek(max(0, size - 65557))
+        tail = f.read()
+        i = tail.rfind(b"PK\x05\x06")
+        if i < 0 or len(tail) - i < 22:
+            raise ValueError("Missing language ZIP directory")
+        footer = tail[i:i + 22]
+        if struct.unpack("<H", footer[20:22])[0] != len(tail) - i - 22:
+            raise ValueError("Invalid language ZIP comment")
+    count, cd_size, offset = struct.unpack("<HII", footer[10:20])
+    limit = offset + cd_size
+    entries = []
+    if limit > size - 22:
+        raise ValueError("Invalid language ZIP directory")
+    for _ in range(count):
+        f.seek(offset)
+        header = read_exact(f, 46)
+        if not header.startswith(b"PK\x01\x02"):
+            raise ValueError("Invalid language ZIP entry")
+        method = struct.unpack("<H", header[10:12])[0]
+        crc, csize, usize, nlen, elen, clen = struct.unpack("<IIIHHH", header[16:34])
+        lho = struct.unpack("<I", header[42:46])[0]
+        name = read_exact(f, nlen)
+        offset += 46 + nlen + elen + clen
+        f.seek(lho)
+        local = read_exact(f, 30)
+        if not local.startswith(b"PK\x03\x04"):
+            raise ValueError("Invalid local language ZIP entry")
+        lnlen, lelen = struct.unpack("<HH", local[26:30])
+        start = lho + 30 + lnlen + lelen
+        if offset > limit or start + csize > limit - cd_size:
+            raise ValueError("Invalid language ZIP entry size")
+        entries.append((name, method, crc, csize, usize, start))
+    return entries
+
 def zip_read(b):
     i = b.rfind(b"PK\x05\x06")
     cd_off = struct.unpack("<I", b[i+16:i+20])[0]

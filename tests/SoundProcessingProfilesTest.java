@@ -71,6 +71,7 @@ public final class SoundProcessingProfilesTest {
 
     static IFrameworkAccess framework;
     static Object toneFactory;
+    static AbstractModelBank toneBank;
     static ChoiceModel surroundModel, threeDModel;
     static RangeModel surroundLevelModel;
     static ChoiceModel cp20UpmixModel, genDspModel;
@@ -174,7 +175,8 @@ public final class SoundProcessingProfilesTest {
         field(CarPlaySettingsUi.class, "amplifier").set(null, Integer.valueOf(4));
 
         toneFactory = SoundControlUi.newFactory(framework);
-        Object bank = SoundControlUi.newBank();
+        toneBank = SoundControlUi.newBank();
+        Object bank = toneBank;
         call(bank, "createModel", new Class[]{ int.class }, SoundControlUi.MODEL_SURROUND % 100000);
         call(bank, "createModel", new Class[]{ int.class }, SoundControlUi.MODEL_SURROUND_LEVEL % 100000);
         call(bank, "createModel", new Class[]{ int.class }, SoundControlUi.MODEL_THREE_D % 100000);
@@ -565,10 +567,39 @@ public final class SoundProcessingProfilesTest {
         check(menu.getChildrenSize() == 3, "Speaker diagnostics has 3 rows (Test tone, Speaker, Frequency), got " + menu.getChildrenSize());
         MenuItemController diagCh8 = (MenuItemController) menu.getChild(1);
         check(diagCh8.getTextIds().length == 8, "external_512 speaker diagnostics must list 8 channels, got " + diagCh8.getTextIds().length);
-        SoundProcessingProfiles.setSpeakerTestEnabled(true);
-        check(SoundProcessingProfiles.isSpeakerTestEnabled(), "speaker test tone enabled");
+        /* Walk the same model inventory and lookup as the HMI, then send actual
+         * ChoiceModel events. Calling the profile setters directly misses unregistered rows. */
+        ChoiceModel[] diagnosticModels = new ChoiceModel[3];
+        for (int i = 0; i < diagnosticModels.length; i++) {
+            int id = ((MenuItemController) menu.getChild(i)).getModelID();
+            boolean registered = false;
+            for (int visibleId : toneBank.getAllModelIds()) {
+                if (visibleId == id) registered = true;
+            }
+            check(registered, "speaker diagnostics model is in the Tone bank inventory: " + id);
+            diagnosticModels[i] = (ChoiceModel) toneBank.getModel(id);
+            check(diagnosticModels[i] != null, "speaker diagnostics model resolves: " + id);
+        }
+        ChoiceModel testTone = diagnosticModels[0], speaker = diagnosticModels[1], frequency = diagnosticModels[2];
+        speaker.itemSelected(6, 0);
+        frequency.itemSelected(5, 0);
+        drain();
+        check(speaker.getValue() == 6 && SoundProcessingProfiles.getSpeakerTestChannel() == 6,
+            "TFL selection retained by the HMI and profile");
+        check(frequency.getValue() == 5 && SoundProcessingProfiles.getSpeakerTestFreqHz() == 3500,
+            "3500 Hz selection retained by the HMI and profile");
+        testTone.itemSelected(1, 0);
+        drain();
+        check(testTone.getValue() == 1 && SoundProcessingProfiles.isSpeakerTestEnabled(),
+            "Test tone checkbox starts the test and stays checked");
+        speaker.itemSelected(7, 0);
+        drain();
+        check(speaker.getValue() == 7 && SoundProcessingProfiles.getSpeakerTestChannel() == 7,
+            "TFR selection retained with the tone enabled");
         check(Boolean.TRUE.equals(call(nav, "handleBack", new Class[0])), "BACK from PAGE_DIAG to PAGE_ROOT");
-        check(!SoundProcessingProfiles.isSpeakerTestEnabled(), "leaving PAGE_DIAG must stop speaker test tone");
+        drain();
+        check(testTone.getValue() == 0 && !SoundProcessingProfiles.isSpeakerTestEnabled(),
+            "leaving PAGE_DIAG stops the test and resets the checkbox");
         check(Boolean.TRUE.equals(call(nav, "handleBack", new Class[0])), "BACK to PAGE_EFFECTS");
         check(menu.getChildrenSize() == 4 && menu.getChild(1) == entry, "original Sound effects items restored");
         check(titleLbl.getTextIds()[0] == 1000502 && crumbLbl.getTextIds()[0] == 1000501,

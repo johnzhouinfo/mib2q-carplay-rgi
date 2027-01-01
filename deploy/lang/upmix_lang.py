@@ -18,6 +18,28 @@ LABEL = "CarPlay UpMix"
 OUR_LABELS = (LABEL, "UpMix")   # any wording we ever wrote: rewritten, not "taken"
 SLOT = 1000          # past the stock Tone table (897 slots on US/EU/CN); text id = 1000000 + slot
 CM_SLOT = 1500       # past the stock Connectivity table (~1228 slots); text id = 2500000 + slot
+DIAG_SLOT = 1900    # SoundProcessingMenu.DIAG_TEXT_BASE - 1000000
+DIAG_TEXTS = (
+    "Speaker diagnostics",
+    "Detected: 2ch (2.0) - play CarPlay audio to test",
+    "Detected: 6ch (5.1) - play CarPlay audio to test",
+    "Detected: 8ch (5.1.2) - play CarPlay audio to test",
+    "Test tone",
+    "Replace CarPlay audio with single-speaker tone",
+    "Speaker",
+    "Select speaker channel to test",
+    "Frequency",
+    "70 Hz sub, 500-1k mid, 3.5k-5k A-pillar tweeter",
+    "1: FL (Front Left)",
+    "2: FR (Front Right)",
+    "3: C (Centre)",
+    "4: LFE (Subwoofer)",
+    "5: Ls (Rear Left)",
+    "6: Rs (Rear Right)",
+    "7: TFL (Height Left / A-pillar)",
+    "8: TFR (Height Right / A-pillar)",
+    "70 Hz", "250 Hz", "500 Hz", "1000 Hz", "2000 Hz", "3500 Hz", "5000 Hz", "8000 Hz",
+)
 
 LEVELS = {
     "en": ["Moderate", "Normal", "Full", "Aggressive"],
@@ -4301,15 +4323,25 @@ CM_VEHICLE_EXTRA_TEXTS = {
     "zh_HK": ["\u8eca\u8f1b\u8cc7\u8a0a\u4e0b\u884c", "\u6a94\u4f4d", "\u5ba4\u5916\u6eab\u5ea6", "\u5f15\u64ce\u6a5f\u6cb9\u6eab\u5ea6", "\u51b7\u537b\u6db2\u6eab\u5ea6", "\u672c\u6b21\u884c\u99db\u91cc\u7a0b", "\u7e3d\u91cc\u7a0b", "\u5269\u9918\u7e8c\u822a", "\u8eca\u901f", "\u5269\u9918\u6cb9\u91cf", "\u5c0f\u5c4f\u6aa2\u8996\u986f\u793a"],
 }
 
-def zip_write_to(f, names, meta, raw):
-    """ldzip.zip_write, streamed: the same bytes without building the archive in
-    memory (the EU zip is 4.2 MB; the in-memory concat ran out of heap)."""
+def zip_write_to(f, source, entries, replacements):
+    """Copy unmodified ZIP bodies in chunks, retaining their method and CRC."""
     central = []; off = 0
-    for name in names:
-        method, crc, usize = meta[name]; body = raw[name]; nm = name.encode("utf-8"); csize = len(body)
+    for nm, method, crc, csize, usize, start in entries:
+        body = replacements.get(nm)
+        if body is not None:
+            method = 0; crc = ldzip.crc32(body); csize = usize = len(body)
         lh = (b"PK\x03\x04" + struct.pack("<HHHHH", 20, 0, method, 0, 0)
               + struct.pack("<III", crc, csize, usize) + struct.pack("<HH", len(nm), 0) + nm)
-        f.write(lh); f.write(body)
+        f.write(lh)
+        if body is not None:
+            f.write(body)
+        else:
+            source.seek(start)
+            remaining = csize
+            while remaining:
+                chunk = ldzip.read_exact(source, min(remaining, 8192))
+                f.write(chunk)
+                remaining -= len(chunk)
         central.append(b"PK\x01\x02" + struct.pack("<HHHHHH", 20, 20, 0, method, 0, 0)
                        + struct.pack("<III", crc, csize, usize)
                        + struct.pack("<HHHHH", len(nm), 0, 0, 0, 0)
@@ -4318,7 +4350,7 @@ def zip_write_to(f, names, meta, raw):
     clen = 0
     for c in central:
         f.write(c); clen += len(c)
-    f.write(b"PK\x05\x06" + struct.pack("<HH", 0, 0) + struct.pack("<HH", len(names), len(names))
+    f.write(b"PK\x05\x06" + struct.pack("<HH", 0, 0) + struct.pack("<HH", len(entries), len(entries))
             + struct.pack("<I", clen) + struct.pack("<I", off) + struct.pack("<H", 0))
 
 def _tone_added_foreign(have, _want, _loc):
@@ -4345,90 +4377,121 @@ def _cm_is_legacy_card(have, loc):
             and have[start + 1] in (texts[1], _lang(CM_CARD_LEGACY_TEXTS, loc)[0]))
 
 def _cm_card_foreign(have, want, loc):
-    bad = []
-    for k, t in enumerate(have[96:104]):
-        if t and (k >= len(CM_ADDED_OUR_SLOTS) or t not in CM_ADDED_OUR_SLOTS[k]):
-            if not _cm_is_legacy_card(have, loc):
-                bad.append((1596 + k, t))
-    start = CM_CARD_FIRST_SLOT - CM_SLOT
-    # Released vehicle-card builds used the shorter small-view label at slot start+12.
-    old_small_view = _cm_old_card_texts(loc)[-1]
-    bad += [(CM_SLOT + i, have[i]) for i in range(start, len(have))
-            if have[i] and have[i] != want[i]
-            and not (i == start + 12 and have[i] == old_small_view)]
     old = CM_CARD_LEGACY_FIRST_SLOT - CM_SLOT
-    if _cm_is_legacy_card(have, loc):
-        current = _cm_old_card_texts(loc)
-        legacy = dict(zip(CM_CARD_LEGACY_SLOTS, _lang(CM_CARD_LEGACY_TEXTS, loc)))
-        bad += [(CM_SLOT + i, have[i]) for i in range(old, min(len(have), 1596 - CM_SLOT))
-                if have[i] and have[i] != current[i - old] and have[i] != legacy.get(CM_SLOT + i)]
-    elif len(have) > old and have[old] and have[old] != want[old]:
-        bad.append((CM_SLOT + old, have[old]))
+    start = CM_CARD_FIRST_SLOT - CM_SLOT
+    shifted = 1600 - CM_SLOT
+    old_texts = _cm_old_card_texts(loc)
+    full_legacy = _cm_is_legacy_card(have, loc)
+    # The December 20/21 builds relocated the card to 1600 but carried the
+    # original speed/fuel tail at 1596..1599 through unchanged.
+    has_old_tail = have[96:98] == old_texts[13:15]
+    has_shifted_card = have[shifted:shifted + 2] == old_texts[:2]
+    retired_current = _lang({
+        "en": "Current Consumption",
+        "zh": "\u77ac\u65f6\u6cb9\u8017",
+        "zh_HK": "\u5373\u6642\u6cb9\u8017",
+    }, loc)
+    legacy = dict(zip(CM_CARD_LEGACY_SLOTS, _lang(CM_CARD_LEGACY_TEXTS, loc)))
+    bad = []
+    for i in range(old, len(have)):
+        text = have[i]
+        if not text or text == want[i]:
+            continue
+        if 96 <= i < start and text in CM_ADDED_OUR_SLOTS[i - 96]:
+            continue
+        if full_legacy or (has_old_tail and i >= 96):
+            if i < old + len(old_texts) and text == old_texts[i - old]:
+                continue
+            if text == legacy.get(CM_SLOT + i) or (i == 99 and text == retired_current):
+                continue
+        if has_shifted_card and shifted <= i < shifted + len(want) - start:
+            if text == want[start + i - shifted] or (i == shifted + 12 and text == old_texts[-1]):
+                continue
+        if i == start + 12 and text == old_texts[-1]:
+            continue
+        if i < 96 and i != old and not full_legacy:
+            continue
+        bad.append((CM_SLOT + i, text))
     return bad
 
-def _cm_upgrade_texts(loc, strs):
-    return cm_texts(loc)
-def patch_table(n, loc, slot, want, our_labels, meta, raw, added_check=None, trim_max=None):
-    m = meta[n][0]
-    strs, flags = ldzip.d_unpack(ldzip.inflate(raw[n]) if m == 8 else raw[n])
+def _diag_foreign(have, want, _loc):
+    return [(DIAG_SLOT + i, t) for i, t in enumerate(have) if t and t != want[i]]
+
+def patch_table(strs, flags, loc, slot, want, our_labels, added_check):
     if callable(want):
         want = want(loc, strs)
     have = strs[slot:slot + len(want)]
     end = slot + len(want)
-    trim = trim_max is not None and len(strs) > end and len(strs) <= trim_max and have and have[0] in our_labels
-    if have == want and not trim:
-        return (0, 1, 0)
+    if have == want:
+        return 0, 0
     # slots added to our block later: an older install of ours left them empty,
     # so a text there that is not one of ours belongs to someone else
-    foreign = added_check(have, want, loc) if added_check is not None else []
+    foreign = added_check(have, want, loc)
     if ((not have or have[0] not in our_labels) and [t for t in have if t]) or foreign:
         print("UpMix texts: %s slots %d.. hold other text %r - skipped" % (loc, slot, foreign or have))
-        return (0, 0, 1)
-    flags = bytearray(flags)
+        return 0, 1
     while len(strs) < end:
         strs.append(""); flags.append(0)
     for k in range(len(want)):
         strs[slot + k] = want[k]; flags[slot + k] = 8 if want[k] else 0
-    if trim:
-        strs = strs[:end]
-        flags = flags[:end]
-    d = ldzip.d_pack(strs, flags)
-    raw[n] = d; meta[n] = (0, ldzip.crc32(d), len(d))
-    return (1, 0, 0)
+    return 1, 0
 
 def patch(zp, legacy_marker=None):
     try:
         import gc
     except ImportError:
         gc = None
-    names, meta, raw = ldzip.zip_read(open(zp, "rb").read())
-    pre_tone = "resources/%s/strings_" % SCREEN
-    pre_cm   = "resources/%s/strings_" % CM_SCREEN
-    added = present = taken = 0
+    pre_tone = ("resources/%s/strings_" % SCREEN).encode("ascii")
+    pre_cm = ("resources/%s/strings_" % CM_SCREEN).encode("ascii")
+    present = taken = 0
+    replacements = {}
     legacy_card = [False]
 
     def cm_upgrade(loc, strs):
         legacy_card[0] = _cm_is_legacy_card(strs[CM_SLOT:], loc)
-        return _cm_upgrade_texts(loc, strs)
+        return cm_texts(loc)
 
     migrated = False
-    for n in names:
-        if n.startswith(pre_tone) and n.endswith(".data"):
-            loc = n[len(pre_tone):-len(".data")]
-            a, p, t = patch_table(n, loc, SLOT, texts, OUR_LABELS, meta, raw, _tone_added_foreign)
-            added += a; present += p; taken += t
+    tmp = zp + ".carplay-new"
+    with open(zp, "rb") as source:
+        entries = ldzip.zip_index(source)
+        for name, method, _crc, csize, _usize, start in entries:
+            if not name.endswith(b".data"):
+                continue
+            is_cm = name.startswith(pre_cm)
+            if not is_cm and not name.startswith(pre_tone):
+                continue
+            prefix = pre_cm if is_cm else pre_tone
+            loc = name[len(prefix):-5].decode("utf-8")
+            source.seek(start)
+            data = ldzip.read_exact(source, csize)
+            if method == 8:
+                data = ldzip.inflate(data)
+            strs, flags = ldzip.d_unpack(data)
+            flags = bytearray(flags)
+            if is_cm:
+                changed, conflict = patch_table(strs, flags, loc, CM_SLOT, cm_upgrade, CM_OUR_LABELS, _cm_card_foreign)
+                migrated = migrated or (changed and legacy_card[0])
+            else:
+                changed, conflict = patch_table(strs, flags, loc, SLOT, texts, OUR_LABELS, _tone_added_foreign)
+                if not conflict:
+                    diag_changed, conflict = patch_table(strs, flags, loc, DIAG_SLOT,
+                        list(DIAG_TEXTS), (DIAG_TEXTS[0],), _diag_foreign)
+                    changed = changed or diag_changed
+            taken += conflict
+            if changed:
+                replacements[name] = ldzip.d_pack(strs, flags)
+            elif not conflict:
+                present += 1 - conflict
+            data = strs = flags = None
             if gc: gc.collect()
-        elif n.startswith(pre_cm) and n.endswith(".data"):
-            loc = n[len(pre_cm):-len(".data")]
-            a, p, t = patch_table(n, loc, CM_SLOT, cm_upgrade, CM_OUR_LABELS, meta, raw, _cm_card_foreign)
-            migrated = migrated or (a and legacy_card[0])
-            added += a; present += p; taken += t
-            if gc: gc.collect()
+        if replacements:
+            with open(tmp, "wb") as dest:
+                zip_write_to(dest, source, entries, replacements)
+    added = len(replacements)
     if added + present + taken == 0:
         print("UpMix texts: no %s tables in %s" % (SCREEN, zp)); return 1
     if added:
-        tmp = zp + ".carplay-new"
-        f = open(tmp, "wb"); zip_write_to(f, names, meta, raw); f.close()
         if migrated and legacy_marker:
             open(legacy_marker, "ab").close()
         os.rename(tmp, zp)
@@ -4436,4 +4499,7 @@ def patch(zp, legacy_marker=None):
     return 1 if taken else 0
 
 if __name__ == "__main__":
-    sys.exit(patch(sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else None))
+    # An occupied slot is a completed check. The installer must not retry it
+    # with the smaller default MicroPython heap.
+    result = patch(sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else None)
+    sys.exit(10 if result else 0)
